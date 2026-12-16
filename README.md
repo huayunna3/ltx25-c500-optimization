@@ -87,6 +87,20 @@
   - 若业务要求同 seed 可复现或与 1024 高度一致，需要试 256/512 分桶或关闭 `ENABLE_SEQLEN_BUCKET`。
 - **部分 offload** 与旧的整模块交错方案在同 seed 下也有像素级数值漂移（5s PSNR-Y 约 23.9 dB，10s 约 34.3 dB），同配置重复请求逐帧完全一致；推测来自显存布局/非确定性核选择在扩散迭代中的放大。生产使用前建议用多组 prompt/分辨率/时长做质量回归。
 
+### 1.6 稳定性 / 混合压力测试记录（部分完成）
+
+测试条件：最终配置服务（`partial_offload` 10 + 自动文本分桶 128、`dynamic=False`），直接请求 `/v1/videos/sync`，3 个短 prompt 轮换、seed 逐条变化。
+
+30 条串行混合请求（15×5s + 15×10s）结果：
+
+- **30/30 HTTP 200**；无 OOM / RuntimeError / Traceback；服务进程始终存活
+- 5s：首条 19 s（首次该形状热身），其余热态 **13–14 s**（中位 14 s）
+- 10s：首条 31 s（首次该形状热身），其余热态 **28–29 s**（中位 29 s）
+- 主机内存：`VmHWM` 全程恒定 **47.08 GiB**；RSS 在 17.35–18.71 GiB 间周期性波动；cgroup 内存 26.02 → 27.54 GiB，无持续上涨
+- **说明**：这是 30 条串行混合请求的部分结果；原计划的并发 2/4 客户端阶段因让路 FastAPI 网关本地测试而中途停止，**尚未执行**，不能当作并发稳定性证明。
+
+原始数据：`docs/soak/results.tsv`、`docs/soak/mem.tsv`、`docs/soak/run.log`；可重跑脚本：`bench/soak_test.sh`（含完整 50 条串行 + 并发 2×5s / 2×10s / 4×5s 流程，可补跑并发阶段）。
+
 ---
 
 ## 2. 优化点
@@ -168,6 +182,7 @@ docs/
   DEPLOY.md                     # 完整部署配方（含环境/模型/补丁/启动/请求）
   RESULTS.md                    # 基准与测量记录
   ISSUES.md                     # 已遇到的问题与解决记录
+  soak/                         # 稳定性/混合压力测试原始数据 (results.tsv / mem.tsv / run.log)
 ltxops/                         # 运行时补丁，整目录复制到服务器 /data/ltx25/ltxops
   sitecustomize.py              # PYTHONPATH 注入入口：自动加载下面 3 个补丁
   partial_offload.py            # 最终：部分 DiT offload + 永久 CPU pinned 备份
@@ -187,6 +202,7 @@ config/
   env.sh                        # 环境变量（HF/TILELANG 缓存目录等）
 bench/
   bench.py                      # 早期单算子/模型基准脚本
+  soak_test.sh                  # 稳定性测试脚本（串行混合 + 并发 2/4 客户端，可重跑）
 ```
 
 ### 3.1 需要改动的系统/模型文件（极少数）
