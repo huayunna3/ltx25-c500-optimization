@@ -1,12 +1,14 @@
 """LTX-2.5 文本序列按实际 token 数分桶（128 的倍数）。
 
 开关文件 /data/ltx25/ltxops/ENABLE_SEQLEN_BUCKET 存在时生效；删除即恢复固定 1024。
+强制测试分桶：/data/ltx25/ltxops/SEQ_FIXED 内容为 128/256/512/1024 时，直接使用该固定长度（用于 A/B 测试）。
 不修改 site-packages，按 _prepare_prompt_context 包装；日志写 /data/ltx25/logs/seqlen.log。
 """
 import os
 
 _DIR = os.path.dirname(os.path.abspath(__file__))
 FLAG = os.path.join(_DIR, "ENABLE_SEQLEN_BUCKET")
+FIXED_FILE = os.path.join(_DIR, "SEQ_FIXED")
 LOG = os.path.join(_DIR, "..", "logs", "seqlen.log")
 _applied = False
 
@@ -52,6 +54,13 @@ def _apply():
             return orig_max
         if prompt_embeds is not None or orig_max is None or orig_max <= 0:
             return orig_max
+        try:
+            if os.path.exists(FIXED_FILE):
+                fixed = int(open(FIXED_FILE).read().strip())
+                if fixed > 0:
+                    return int(min(fixed, int(orig_max)))
+        except Exception:
+            pass
         tok = getattr(self, "tokenizer", None)
         if tok is None:
             return orig_max
