@@ -1,0 +1,312 @@
+# LTX-2.5 on MetaX C500（64 GiB 单卡）部署与优化
+
+本仓库是在**沐曦 MetaX C500 单卡 64 GiB** 上部署 **LTX-2.5（22B 音视频 DiT，distilled one-stage）** 的 vLLM-Omni 0.28 可迁移配方、运行时优化补丁与实测数据。
+
+- 模型权重不随仓库分发（约 66 GiB）；需要自行从 `Lightricks/LTX-2.5-Diffusers` 获取。
+- 所有补丁均为**可回滚、开关式**：不改模型权重，尽量不改 site-packages；核心运行时优化通过 `PYTHONPATH` + `sitecustomize.py` 注入。
+- 5s/10s 基准口径：768×512、24fps、`seed=1234`、prompt `A red fox in fresh snow at sunrise, warm rim light, 35mm film grain`、8 步蒸馏；5s 对应 `num_frames=121`，10s 对应 `num_frames=241`。
+
+> 注意：本仓库早期文档里的 1s（`num_frames=25`）数字会把权重搬运/文本编码等固定开销放大，已以 **5s/10s 口径**为准；1s 数据仅作开发过程中定位用。
+
+---
+
+## 1. 优化点
+
+### 1.1 `diffusion_compile_dynamic: false`（纯配置，必做）
+
+- `OmniDiffusionConfig.diffusion_compile_dynamic` 默认是 `True`。
+- regional `torch.compile` 在 `dynamic=True` 下会反复触发 dynamo guard 重编译（日志可见 `torch._dynamo hit config.recompile_limit (8)`），热态反而更慢。
+- 通过 `LTX_OD_KWARGS_JSON` 透传 `"diffusion_compile_dynamic": false` 即可，不修改任何源码。
+- `dynamic=False` 让 48 个 `LTX2VideoTransformerBlock` 使用静态形状编译，首请求编译时间也显著下降（16 s 量级 vs 60 s+）。
+
+### 1.2 文本序列按实际 token 数分桶（`ltxops/seqlen_patch.py`）
+
+- 原实现 `_get_gemma_prompt_embeds` 固定 `max_sequence_length=1024` 且 `padding="max_length"`：
+  - 短 prompt（约 20 token）也跑 1024 token 的 Gemma4 12B eager 前向；
+  - 更关键的是 LTX-2.5 connectors 用 128 个 learnable register 把 padding 位置填满，输出仍为 1024 个 context token，`encoder_attention_mask=None`，因此 **DiT 48 个 block × 8 步的 cross-attention 每步都消费 1024 个 text token**。
+- 补丁按 `_get_gemma_prompt_embeds` 同样的 tokenize 规则（strip + BOS）统计实际 token 数，向上取整到 128 的倍数（connectors 要求 `seq_len % 128 == 0`），夹在 `[128, 1024]`：
+  - 20 token 的示例 prompt → `new=128`（8× 缩短）。
+  - 同时降低 Gemma/connectors 计算量与 DiT cross-attention 的 KV 长度。
+- 开关：`ltxops/ENABLE_SEQLEN_BUCKET`（文件存在即生效，删除即恢复固定 1024）。
+- 日志：`/data/ltx25/logs/seqlen.log`（`CHOOSE orig=1024 new=128 tokens=20`）。
+
+### 1.3 部分 DiT offload + 永久 CPU pinned 备份（`ltxops/partial_offload.py`，当前主方案）
+
+问题：C500 可用显存约 62.1 GiB（标称 64 GiB，总可用 63.59 GiB），权重总量约 65.25 GiB：
+
+| 组件 | 权重 |
+|---|---:|
+| transformer (DiT) | 35.37 GiB（48 blocks，每 block 约 0.72 GiB） |
+| text_encoder (Gemma4 12B) | 22.28 GiB |
+| connectors | 5.91 GiB |
+| vae + audio_vae + vocoder | 1.69 GiB |
+
+原框架 `ModelLevelOffloadBackend` 按整模块做互斥换入换出（6 次搬运/请求，总计约 2.8 s）。而单卡也装不下三者同时常驻（DiT+Gemma+connectors=63.56 GiB，尚未算激活），且主机内存 cgroup 上限 48 GiB，不能简单同时做全量 CPU 备份。
+
+最终采用的方案：
+
+- **CPU 永久保留 pinned 备份**：
+  - Gemma：22.28 GiB
+  - connectors：5.91 GiB
+  - DiT 前 `PARTIAL_BLOCKS=10` 个 block：7.20 GiB  
+  - 合计约 35.39 GiB（与原来整块 DiT 搬运的峰值相当，实测进程 `VmHWM` 约 46.5 GiB，低于 48 GiB 上限）
+- **GPU 常驻**：DiT 其余 38 个 block 及其余参数、VAE/audio_vae/vocoder。
+- **每请求流程（稳态无 D2H）**：
+  1. `Gemma` 前向开始前：将 10 个 DiT block 的 `p.data` 指回 CPU 备份（仅指针切换，释放显存，不做 D2H）；从 CPU 备份 H2D 恢复 Gemma（22.28 GiB，约 0.47 s）。
+  2. `Gemma` 前向结束后：`Connectors` 前向开始前，将 Gemma 的 `p.data` 指回 CPU 备份（释放 22.28 GiB，不做 D2H）；H2D 恢复 connectors（5.91 GiB，约 0.18 s）。
+  3. DiT 第 1 个 step 前：释放 connectors（指回 CPU 备份），从 CPU 备份 H2D 恢复 10 个 DiT block（7.20 GiB，约 0.19 s）；后续 7 个 step 直接早退。
+  4. VAE decode 后请求结束，DiT 保持 GPU 常驻，等待下一请求。
+- 开关与参数：
+  - `ltxops/ENABLE_PARTIAL_OFFLOAD` 存在即启用；
+  - `ltxops/PARTIAL_BLOCKS` 内容为同步/异步搬运的 DiT block 数（默认 `10`）；
+  - 日志：`/data/ltx25/logs/partial.log`。
+- 稳态每个请求仅剩 3 次 H2D（合计约 35.4 GiB，约 0.84 s），**0 次 D2H**；原整模块互斥方案约 1.9–2.0 s 搬运。
+
+### 1.4 旧的交错搬运方案（`ltxops/offload_patch.py`，保留作对照）
+
+- 不改变“整模块互斥”的分组，只把 `SequentialOffloadHook.pre_forward` 中的换出（D2H）与换入（H2D）按字节分 8 轮、用两条 CUDA stream 交错并发；
+- 目标 pinned 内存直接分配（避免 `to("cpu")` + `pin_memory()` 二次拷贝）；
+- 开关：`ltxops/ENABLE_OVERLAP_SWAP`（与 `partial_offload` 二选一，最终方案不启用它）；
+- `ltxops/ENABLE_TIMERS` 可打开只读阶段计时（`logs/phase.log`，生产请关闭）。
+- 在 1s 口径下实测单独贡献约 1.0 s（热态 7.23–7.35 s → 6.18–6.30 s）；5s/10s 数据见下表。
+
+### 1.5 TileLang 实验算子（不在最终服务关键路径）
+
+- `ltxops/rmsnorm.py`：可复用 RMSNorm TileLang 算子（C500 上达约 99.8% 带宽峰值）；
+- `ltxops/elt.py`：`ada_rmsnorm` / `scale_shift` / `gated_residual` 融合实验；
+- 已验证服务实际跑 regional `torch.compile` 时 inductor 已能融合这些 elementwise 链，手写 TileLang 收益很小甚至变慢，因此**当前部署未启用**，仅作为后续算子研究保留。
+
+---
+
+## 2. 实测效果（C500 单卡 64 GiB，vLLM-Omni 0.28）
+
+### 2.1 5s / 10s 热态（`diffusion_engine_exec_time_s`，768×512，seed=1234，8 步）
+
+5s = 121 帧，10s = 241 帧，24fps。
+
+| 配置 | 5s 热态 | 10s 热态 |
+|---|---:|---:|
+| 原始默认：`dynamic=True` + 默认整模块 offload + 固定 1024 | 16.08 s | 30.51 s |
+| 上一轮优化：`dynamic=False` + `overlap_swap` + 固定 1024 | 15.38–15.44 s | 29.87 s |
+| `overlap_swap` + 文本分桶 128 | 14.41–14.44 s | 28.58 s |
+| 固定 1024 + `partial_offload`（10 blocks） | 13.75–13.86 s | 28.62 s |
+| **最终：`partial_offload`（10 blocks）+ 文本分桶 128** | **12.66–12.72 s** | **27.28 s** |
+
+最终配置实测冷/热（冷态含编译/预热差异，重启后首请求）：
+
+- 5s：冷态约 18.4–18.6 s，热态 12.66–12.72 s（HTTP wall 约 13 s）
+- 10s：冷态约 29.94 s，热态 27.28 s（HTTP wall 约 29 s）
+- 相对原始默认：5s 约 **1.27×**，10s 约 **1.12×**；相对固定 1024 的上一轮优化，最终方案在 5s 省约 2.7 s、10s 省约 2.6 s。
+
+### 2.2 历史 1s（25 帧）数据（仅作定位参考，勿与 5s/10s 混比）
+
+| 配置 | 冷态首请求 | 热态 |
+|---|---:|---:|
+| 默认（`dynamic=True` + 默认 offload） | 105.4 s | 7.72–7.78 s |
+| + `diffusion_compile_dynamic=false` | 19.5 s | 7.23–7.35 s |
+| + `ENABLE_OVERLAP_SWAP` | 18.2 s | 6.18–6.30 s（最终验证 6.17 s） |
+
+1s 时固定开销占比大（DiT 计算仅约 3.3 s，其余文本/搬运/解码占比高），因此相对收益看起来更大；5s/10s 更接近实际视频生成负载。
+
+### 2.3 公开 GPU 横向参考（供量级判断）
+
+同 768×512、121 帧、8 步 distilled、带音频：
+
+| GPU / 配置 | 单条耗时 | 来源 |
+|---|---:|---|
+| A100 80GB，BF16 | 约 18.5 s（峰值显存 76.8 GB，全常驻） | [nunchaku-lite benchmark](https://nunchaku-lite.readthedocs.io/en/latest/models/ltx2/) |
+| A100 80GB，INT4 r32 | 15.3 s | 同上 |
+| RTX PRO 6000 96GB，BF16 | 9.4–10.9 s（untiled/tiled） | 同上 |
+| RTX PRO 6000，NVFP4 | 6.2–8.0 s | 同上 |
+| RTX 5080 16GB，INT8，两阶段 8+3 步 | 21.94 s | [VRAM16](https://vram16.ullu-egg.com/en/models/ltx-2-5/) |
+| DGX Spark GB10，NVFP4 | 约 70 s | [DGX Spark 实测](https://github.com/Hitheshkaranth/LTX-2.5_Video_DGX_Spark_Setup) |
+
+说明：A100 80GB 显存足以让 BF16 全模型常驻，而 C500 64GB 必须做部分 offload；两边软件栈、文本长度、解码实现也有差异，以上仅作量级参考。C500 实测 BF16 算力峰值约 200.2 TFLOPS（4096³），低于 A100 80GB 的 312 TFLOPS 理论值；最终 5s 12.7 s 已接近 C500 的 BF16 roofline（22B/18.99B 参数 8 步线性层 GEMM 理论下限约 10 s，再加解码/文本/搬运）。
+
+### 2.4 质量/一致性注意
+
+- **文本分桶 128** 能生成连贯的狐狸雪景视频，同 seed 下与固定 1024 的内容构图会不同：
+  - 5s：PSNR-Y 13.18 dB / SSIM 0.57；10s：PSNR-Y 13.97 dB / SSIM 0.69
+  - 若业务要求同 seed 可复现或与 1024 高度一致，需要试 256/512 分桶或关闭 `ENABLE_SEQLEN_BUCKET`。
+- **部分 offload** 与旧的整模块交错方案在同 seed 下也有像素级数值漂移（5s PSNR-Y 约 23.9 dB，10s 约 34.3 dB），同配置重复请求逐帧完全一致；推测来自显存布局/非确定性核选择在扩散迭代中的放大。生产使用前建议用多组 prompt/分辨率/时长做质量回归。
+
+---
+
+## 3. 仓库文件与部署时的替换/安装位置
+
+仓库目录：
+
+```
+README.md                       # 本文件
+docs/
+  DEPLOY.md                     # 完整部署配方（含环境/模型/补丁/启动/请求）
+  RESULTS.md                    # 基准与测量记录
+  ISSUES.md                     # 已遇到的问题与解决记录
+ltxops/                         # 运行时补丁，整目录复制到服务器 /data/ltx25/ltxops
+  sitecustomize.py              # PYTHONPATH 注入入口：自动加载下面 3 个补丁
+  partial_offload.py            # 最终：部分 DiT offload + 永久 CPU pinned 备份
+  seqlen_patch.py               # 最终：文本序列 128 分桶
+  offload_patch.py              # 旧：双流交错 overlap_swap（备选）
+  rmsnorm.py / elt.py           # TileLang 实验算子（当前部署未启用）
+  __init__.py
+patches/
+  patch_od.py                   # 唯一必须改 site-packages 的补丁：LTX_OD_KWARGS_JSON 透传
+  restore_extras.sh             # 回滚 patch_od.py
+  patch_extras.py               # 历史版本（已被 patch_od.py 取代，勿同时执行）
+  patch_pipe.py                 # 历史版本（勿单独执行）
+  restore_tilelang.sh           # 回滚可选 TileLang reduce.h 补丁（如手动打过）
+config/
+  ltx25.yaml                    # deploy yaml
+  mk_yaml.py                    # 生成 ltx25.yaml（路径写死 /data/ltx25/ltx25.yaml，可手改）
+  env.sh                        # 环境变量（HF/TILELANG 缓存目录等）
+bench/
+  bench.py                      # 早期单算子/模型基准脚本
+```
+
+### 3.1 需要改动的系统/模型文件（极少数）
+
+1. **site-packages 补丁（必须）**：
+   - 目标文件：`/opt/conda/lib/python3.12/site-packages/vllm_omni/engine/stage_init_utils.py`
+   - 执行 `patches/patch_od.py`（在服务器上运行，需 root 可写该路径），使其支持 `LTX_OD_KWARGS_JSON` 环境变量透传 `OmniDiffusionConfig` 字段。
+   - 回滚：`patches/restore_extras.sh`（从 `.orig_od` / `.orig_extras` 备份恢复）。
+   - 该补丁是严格 no-op：不设 `LTX_OD_KWARGS_JSON` 时行为不变。
+2. **模型目录只加一个合成配置（必须）**：
+   - 在模型目录 `$MODEL` 下新建 `config.json`（不改任何权重文件）：
+
+     ```json
+     {"model_type": "clip",
+      "architectures": ["LTX2DistilledOneStagePipeline"]}
+     ```
+
+   - 原因：diffusers 包只有 `model_index.json`，vLLM engine 引导链需要 `config.json`，且 `_ARCH_TO_MODEL_TYPE` 没有 LTX。
+3. **运行时补丁目录（不改 site-packages）**：
+   - 将 `ltxops/` 整个目录复制到 `/data/ltx25/ltxops/`，启动时把 `PYTHONPATH` 指向它；
+   - `sitecustomize.py` 在 `vllm_omni` 初始化完成后自动加载补丁；
+   - 开关通过文件标记（`ENABLE_PARTIAL_OFFLOAD` / `ENABLE_SEQLEN_BUCKET` 等）控制，因为 vllm worker 子进程不继承自定义环境变量。
+4. **可选的 TileLang `reduce.h` 补丁**（`restore_tilelang.sh` 涉及）只与 `ltxops/rmsnorm.py` 等实验算子有关，最终服务不需要；如未手工改过，不需要运行。
+
+模型文件（权重）不替换、不修改，也不上传本仓库。
+
+---
+
+## 4. 如何部署运行
+
+以下命令在**远程沐曦 C500 服务器**执行（路径以 `/data/ltx25` 为例，可按实际调整）。
+
+### 4.1 准备目录和模型
+
+```bash
+mkdir -p /data/ltx25/{models,outputs,cache/tilelang,cache/triton,hf,logs,ltxops}
+# 自行准备权重到：
+# /data/ltx25/models/LTX-2.5-Diffusers   （Lightricks/LTX-2.5-Diffusers，diffusers 目录结构）
+# 并在该目录写入上面的合成 config.json
+```
+
+### 4.2 复制补丁/配置并安装 `patch_od.py`
+
+```bash
+# 假设本仓库已 clone 到 /data/ltx25/repo（或直接上传相应文件）
+cp -r /data/ltx25/repo/ltxops/* /data/ltx25/ltxops/
+cp /data/ltx25/repo/config/ltx25.yaml /data/ltx25/ltx25.yaml
+
+# 安装 site-packages 补丁（只需一次）
+/opt/conda/bin/python /data/ltx25/repo/patches/patch_od.py
+```
+
+### 4.3 选择最终优化开关
+
+```bash
+cd /data/ltx25/ltxops
+rm -f ENABLE_OVERLAP_SWAP ENABLE_TIMERS
+touch ENABLE_PARTIAL_OFFLOAD ENABLE_SEQLEN_BUCKET
+printf '10\n' > PARTIAL_BLOCKS
+```
+
+- 关闭文本分桶：`rm -f ENABLE_SEQLEN_BUCKET`（恢复固定 1024，输出与历史 1024 兼容）；
+- 切换回旧交错方案：`rm -f ENABLE_PARTIAL_OFFLOAD; touch ENABLE_OVERLAP_SWAP`；
+- 调整部分 offload 的 DiT block 数：修改 `PARTIAL_BLOCKS`（默认 10，约 7.20 GiB CPU 备份）。
+
+### 4.4 环境变量
+
+```bash
+export MACA_PATH=/opt/maca MACA_HOME=/opt/maca
+export PATH=/opt/maca/mxgpu_llvm/bin:/opt/maca/bin:/opt/conda/bin:/usr/local/bin:/usr/bin:/bin:$PATH
+export LD_LIBRARY_PATH=/opt/maca/lib:/opt/maca/lib64:/opt/maca/ompi/lib:/opt/maca/ucx/lib:/opt/mxdriver/lib:/opt/maca/mxshmem/lib:$LD_LIBRARY_PATH
+export CUDA_PATH=/opt/maca/tools/cu-bridge
+export PYTORCH_ALLOC_CONF=expandable_segments:True
+export TILELANG_CACHE_DIR=/data/ltx25/cache/tilelang
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+export PYTHONPATH=/data/ltx25/ltxops
+
+export LTX_OD_KWARGS_JSON='{
+  "extras": {"ltx2_use_conv_vae": true},
+  "enable_cpu_offload": true,
+  "diffusion_compile_dynamic": false,
+  "custom_pipeline_args": {"pipeline_class": "vllm_omni.diffusion.models.ltx2.pipeline_ltx2.LTX2DistilledOneStagePipeline"}
+}'
+```
+
+三项配置的作用：
+
+- `extras.ltx2_use_conv_vae=true`：走 `vae/` 的卷积 VAE，避开需要 `natten`/HF Hub 的 DiffVAE；
+- `enable_cpu_offload=true`：让 OCR/辅助组件提前停在 CPU，避免初始化时编码器组 + DiT 直接 OOM；
+- `custom_pipeline_args.pipeline_class=...LTX2DistilledOneStagePipeline`：覆盖 `model_index.json` 的 `LTX2Pipeline`（完整版需要 `transformer_full/`），改用 distilled one-stage（使用 `transformer/`）。
+
+### 4.5 启动服务
+
+```bash
+cd /data/ltx25
+nohup /opt/conda/bin/vllm serve /data/ltx25/models/LTX-2.5-Diffusers \
+  --omni --deploy-config /data/ltx25/ltx25.yaml \
+  --host 127.0.0.1 --port 8098 > logs/serve.log 2>&1 &
+```
+
+等待就绪（约 4–5 分钟，含加载 + regional compile + dummy run）：
+
+```bash
+for i in $(seq 1 200); do
+  curl -s -m 3 http://127.0.0.1:8098/v1/models > /dev/null && break
+  sleep 3
+done
+```
+
+### 4.6 发送请求
+
+`/v1/videos/sync` 只接受 **form-data**；`num_frames` 必须满足 `8k+1`（如 25=1s、121=5s、241=10s，24fps）：
+
+```bash
+curl -X POST http://127.0.0.1:8098/v1/videos/sync \
+  -F 'prompt=A red fox in fresh snow at sunrise, warm rim light, 35mm film grain' \
+  -F 'size=768x512' -F 'num_frames=121' -F 'seed=1234' \
+  -o /data/test/out_5s.mp4
+```
+
+### 4.7 启动后自检
+
+正常启动日志应包含：
+
+```
+Model-level offloading enabled: transformer <-> text_encoder, connectors (mutual exclusion); resident on GPU: vocoder
+Regional compilation applied to 48 module(s) for repeated blocks ['LTX2VideoTransformerBlock'].
+Model runner: transformer configured for lazy regional torch.compile with dynamic=False
+```
+
+启用文件后，对应日志：
+
+```bash
+tail -5 /data/ltx25/logs/partial.log     # 应有 APPLIED / GEMMA_IN / CONN_IN / LOAD_DIT / DI T_IN
+tail -5 /data/ltx25/logs/seqlen.log      # 应有 APPLIED / CHOOSE orig=1024 new=128 ...
+```
+
+服务统计日志中可看每次请求的 `diffusion_engine_exec_time_s`。
+
+---
+
+## 5. 注意事项
+
+- 目前实测环境：Ubuntu 22.04、MACA 3.8.2.6 / Driver 3.9.35、Python 3.12.11、torch 2.10.0+metax3.8.2.2、triton 3.6.0+metax、tilelang 0.1.12+maca、vllm 0.28.0、vllm-metax 0.28.0、vllm-omni 0.28.0、vllm_omni_metax 0.28.0、transformers 5.14.1、diffusers 0.40.0。
+- `vllm_omni_metax` 按 MACA 3.9.0 编译，运行时 3.8.2 会打印兼容性 warning，但服务可运行。
+- 本机无 NVML，显存统计走 profiling fallback。
+- 主机内存 48 GiB cgroup 上限；`partial_offload` 的 CPU pinned 备份约 35.4 GiB，实测 `VmHWM` 约 46.5 GiB，部署时不要同时运行其他大内存进程。
+- 首次请求/形状变化会触发 lazy regional compile，冷态比热态慢；`seqlen_patch` 动态切换 1024↔128 会在同一进程中触发一次新形状编译。
+- 更多问题记录见 [docs/ISSUES.md](docs/ISSUES.md)，完整部署细节见 [docs/DEPLOY.md](docs/DEPLOY.md)，完整实测数据见 [docs/RESULTS.md](docs/RESULTS.md)。
