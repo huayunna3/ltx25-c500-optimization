@@ -16,3 +16,6 @@ __pycache__/
 *.pyc
 .ipynb_checkpoints/
 .DS_Store
+
+# 保留稳定性测试原始日志
+!docs/soak/run.log
