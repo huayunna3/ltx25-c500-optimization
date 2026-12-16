@@ -10,16 +10,75 @@
 
 ---
 
-## 1. 优化点
+## 1. 实测效果
 
-### 1.1 `diffusion_compile_dynamic: false`（纯配置，必做）
+### 1.1 速度对比总表：公开 GPU 横向参考（排前）+ 当前环境原始/优化后
+
+统一任务口径：768×512、24fps、`seed=1234`、8 步蒸馏；5s = 121 帧，10s = 241 帧。
+公开 GPU 参考均为 121 帧 / 8 步（对应 5s）；当前环境为 C500 服务端 `diffusion_engine_exec_time_s` 热态，原始默认与优化后都列入表中（加粗）。
+
+| 类别 / 配置 | 5s（121 帧） | 10s（241 帧） | 备注 / 来源 |
+|---|---:|---:|---|
+| **公开 GPU 参考：A100 80GB，BF16** | **约 18.5 s/clip** | — | 峰值显存 76.8 GB，全常驻；[nunchaku-lite benchmark](https://nunchaku-lite.readthedocs.io/en/latest/models/ltx2/) |
+| **公开 GPU 参考：A100 80GB，INT4 r32** | **15.3 s/clip** | — | 同上 |
+| **公开 GPU 参考：RTX PRO 6000 96GB，BF16** | **9.4–10.9 s/clip** | — | untiled 9.4 / tiled 10.9；同上 |
+| **公开 GPU 参考：RTX PRO 6000 96GB，NVFP4** | **6.2–8.0 s/clip** | — | untiled 6.2 / tiled 8.0；同上 |
+| **公开 GPU 参考：RTX 5080 16GB，INT8，两阶段 8+3 步** | **21.94 s/clip** | — | [VRAM16](https://vram16.ullu-egg.com/en/models/ltx-2-5/) |
+| **公开 GPU 参考：DGX Spark GB10，NVFP4** | **约 70 s/clip** | — | [DGX Spark 实测](https://github.com/Hitheshkaranth/LTX-2.5_Video_DGX_Spark_Setup) |
+| **当前环境：MetaX C500 64GB，原始默认**（`dynamic=True` + 默认整模块 offload + 固定 1024 文本） | **16.08 s** | **30.51 s** | 当前环境优化前（同一测例） |
+| **当前环境：MetaX C500 64GB，优化后**（`dynamic=False` + `partial_offload(10 blocks)` + 文本分桶 128） | **12.66–12.72 s** | **27.28 s** | **当前最终方案（加粗）** |
+
+说明：A100 80GB 显存足以让 BF16 全模型常驻，而 C500 64GB 必须做部分 offload；两边软件栈、文本长度、解码实现也有差异，公开数字仅作量级参考。C500 实测 BF16 算力峰值约 200.2 TFLOPS（4096³），低于 A100 80GB 的 312 TFLOPS 理论值；最终 5s 12.7 s 已接近 C500 的 BF16 roofline（22B/18.99B 参数 8 步线性层 GEMM 理论下限约 10 s，再加解码/文本/搬运）。
+
+### 1.2 当前环境各优化配置 5s/10s 热态对比
+
+5s = 121 帧，10s = 241 帧，24fps。
+
+| 配置 | 5s 热态 | 10s 热态 |
+|---|---:|---:|
+| 原始默认：`dynamic=True` + 默认整模块 offload + 固定 1024 | 16.08 s | 30.51 s |
+| 上一轮优化：`dynamic=False` + `overlap_swap` + 固定 1024 | 15.38–15.44 s | 29.87 s |
+| `overlap_swap` + 文本分桶 128 | 14.41–14.44 s | 28.58 s |
+| 固定 1024 + `partial_offload`（10 blocks） | 13.75–13.86 s | 28.62 s |
+| **最终：`partial_offload`（10 blocks）+ 文本分桶 128** | **12.66–12.72 s** | **27.28 s** |
+
+最终配置实测冷/热（冷态含编译/预热差异，重启后首请求）：
+
+- 5s：冷态约 18.4–18.6 s，热态 12.66–12.72 s（HTTP wall 约 13 s）
+- 10s：冷态约 29.94 s，热态 27.28 s（HTTP wall 约 29 s）
+- 相对原始默认：5s 约 **1.27×**，10s 约 **1.12×**；相对固定 1024 的上一轮优化，最终方案在 5s 省约 2.7 s、10s 省约 2.6 s。
+
+
+### 1.3 历史 1s（25 帧）数据（仅作定位参考，勿与 5s/10s 混比）
+
+| 配置 | 冷态首请求 | 热态 |
+|---|---:|---:|
+| 默认（`dynamic=True` + 默认 offload） | 105.4 s | 7.72–7.78 s |
+| + `diffusion_compile_dynamic=false` | 19.5 s | 7.23–7.35 s |
+| + `ENABLE_OVERLAP_SWAP` | 18.2 s | 6.18–6.30 s（最终验证 6.17 s） |
+
+1s 时固定开销占比大（DiT 计算仅约 3.3 s，其余文本/搬运/解码占比高），因此相对收益看起来更大；5s/10s 更接近实际视频生成负载。
+
+
+### 1.4 质量/一致性注意
+
+- **文本分桶 128** 能生成连贯的狐狸雪景视频，同 seed 下与固定 1024 的内容构图会不同：
+  - 5s：PSNR-Y 13.18 dB / SSIM 0.57；10s：PSNR-Y 13.97 dB / SSIM 0.69
+  - 若业务要求同 seed 可复现或与 1024 高度一致，需要试 256/512 分桶或关闭 `ENABLE_SEQLEN_BUCKET`。
+- **部分 offload** 与旧的整模块交错方案在同 seed 下也有像素级数值漂移（5s PSNR-Y 约 23.9 dB，10s 约 34.3 dB），同配置重复请求逐帧完全一致；推测来自显存布局/非确定性核选择在扩散迭代中的放大。生产使用前建议用多组 prompt/分辨率/时长做质量回归。
+
+---
+
+## 2. 优化点
+
+### 2.1 `diffusion_compile_dynamic: false`（纯配置，必做）
 
 - `OmniDiffusionConfig.diffusion_compile_dynamic` 默认是 `True`。
 - regional `torch.compile` 在 `dynamic=True` 下会反复触发 dynamo guard 重编译（日志可见 `torch._dynamo hit config.recompile_limit (8)`），热态反而更慢。
 - 通过 `LTX_OD_KWARGS_JSON` 透传 `"diffusion_compile_dynamic": false` 即可，不修改任何源码。
 - `dynamic=False` 让 48 个 `LTX2VideoTransformerBlock` 使用静态形状编译，首请求编译时间也显著下降（16 s 量级 vs 60 s+）。
 
-### 1.2 文本序列按实际 token 数分桶（`ltxops/seqlen_patch.py`）
+### 2.2 文本序列按实际 token 数分桶（`ltxops/seqlen_patch.py`）
 
 - 原实现 `_get_gemma_prompt_embeds` 固定 `max_sequence_length=1024` 且 `padding="max_length"`：
   - 短 prompt（约 20 token）也跑 1024 token 的 Gemma4 12B eager 前向；
@@ -30,7 +89,7 @@
 - 开关：`ltxops/ENABLE_SEQLEN_BUCKET`（文件存在即生效，删除即恢复固定 1024）。
 - 日志：`/data/ltx25/logs/seqlen.log`（`CHOOSE orig=1024 new=128 tokens=20`）。
 
-### 1.3 部分 DiT offload + 永久 CPU pinned 备份（`ltxops/partial_offload.py`，当前主方案）
+### 2.3 部分 DiT offload + 永久 CPU pinned 备份（`ltxops/partial_offload.py`，当前主方案）
 
 问题：C500 可用显存约 62.1 GiB（标称 64 GiB，总可用 63.59 GiB），权重总量约 65.25 GiB：
 
@@ -62,7 +121,7 @@
   - 日志：`/data/ltx25/logs/partial.log`。
 - 稳态每个请求仅剩 3 次 H2D（合计约 35.4 GiB，约 0.84 s），**0 次 D2H**；原整模块互斥方案约 1.9–2.0 s 搬运。
 
-### 1.4 旧的交错搬运方案（`ltxops/offload_patch.py`，保留作对照）
+### 2.4 旧的交错搬运方案（`ltxops/offload_patch.py`，保留作对照）
 
 - 不改变“整模块互斥”的分组，只把 `SequentialOffloadHook.pre_forward` 中的换出（D2H）与换入（H2D）按字节分 8 轮、用两条 CUDA stream 交错并发；
 - 目标 pinned 内存直接分配（避免 `to("cpu")` + `pin_memory()` 二次拷贝）；
@@ -70,65 +129,11 @@
 - `ltxops/ENABLE_TIMERS` 可打开只读阶段计时（`logs/phase.log`，生产请关闭）。
 - 在 1s 口径下实测单独贡献约 1.0 s（热态 7.23–7.35 s → 6.18–6.30 s）；5s/10s 数据见下表。
 
-### 1.5 TileLang 实验算子（不在最终服务关键路径）
+### 2.5 TileLang 实验算子（不在最终服务关键路径）
 
 - `ltxops/rmsnorm.py`：可复用 RMSNorm TileLang 算子（C500 上达约 99.8% 带宽峰值）；
 - `ltxops/elt.py`：`ada_rmsnorm` / `scale_shift` / `gated_residual` 融合实验；
 - 已验证服务实际跑 regional `torch.compile` 时 inductor 已能融合这些 elementwise 链，手写 TileLang 收益很小甚至变慢，因此**当前部署未启用**，仅作为后续算子研究保留。
-
----
-
-## 2. 实测效果（C500 单卡 64 GiB，vLLM-Omni 0.28）
-
-### 2.1 5s / 10s 热态（`diffusion_engine_exec_time_s`，768×512，seed=1234，8 步）
-
-5s = 121 帧，10s = 241 帧，24fps。
-
-| 配置 | 5s 热态 | 10s 热态 |
-|---|---:|---:|
-| 原始默认：`dynamic=True` + 默认整模块 offload + 固定 1024 | 16.08 s | 30.51 s |
-| 上一轮优化：`dynamic=False` + `overlap_swap` + 固定 1024 | 15.38–15.44 s | 29.87 s |
-| `overlap_swap` + 文本分桶 128 | 14.41–14.44 s | 28.58 s |
-| 固定 1024 + `partial_offload`（10 blocks） | 13.75–13.86 s | 28.62 s |
-| **最终：`partial_offload`（10 blocks）+ 文本分桶 128** | **12.66–12.72 s** | **27.28 s** |
-
-最终配置实测冷/热（冷态含编译/预热差异，重启后首请求）：
-
-- 5s：冷态约 18.4–18.6 s，热态 12.66–12.72 s（HTTP wall 约 13 s）
-- 10s：冷态约 29.94 s，热态 27.28 s（HTTP wall 约 29 s）
-- 相对原始默认：5s 约 **1.27×**，10s 约 **1.12×**；相对固定 1024 的上一轮优化，最终方案在 5s 省约 2.7 s、10s 省约 2.6 s。
-
-### 2.2 历史 1s（25 帧）数据（仅作定位参考，勿与 5s/10s 混比）
-
-| 配置 | 冷态首请求 | 热态 |
-|---|---:|---:|
-| 默认（`dynamic=True` + 默认 offload） | 105.4 s | 7.72–7.78 s |
-| + `diffusion_compile_dynamic=false` | 19.5 s | 7.23–7.35 s |
-| + `ENABLE_OVERLAP_SWAP` | 18.2 s | 6.18–6.30 s（最终验证 6.17 s） |
-
-1s 时固定开销占比大（DiT 计算仅约 3.3 s，其余文本/搬运/解码占比高），因此相对收益看起来更大；5s/10s 更接近实际视频生成负载。
-
-### 2.3 公开 GPU 横向参考（供量级判断）
-
-同 768×512、121 帧、8 步 distilled、带音频：
-
-| GPU / 配置 | 单条耗时 | 来源 |
-|---|---:|---|
-| A100 80GB，BF16 | 约 18.5 s（峰值显存 76.8 GB，全常驻） | [nunchaku-lite benchmark](https://nunchaku-lite.readthedocs.io/en/latest/models/ltx2/) |
-| A100 80GB，INT4 r32 | 15.3 s | 同上 |
-| RTX PRO 6000 96GB，BF16 | 9.4–10.9 s（untiled/tiled） | 同上 |
-| RTX PRO 6000，NVFP4 | 6.2–8.0 s | 同上 |
-| RTX 5080 16GB，INT8，两阶段 8+3 步 | 21.94 s | [VRAM16](https://vram16.ullu-egg.com/en/models/ltx-2-5/) |
-| DGX Spark GB10，NVFP4 | 约 70 s | [DGX Spark 实测](https://github.com/Hitheshkaranth/LTX-2.5_Video_DGX_Spark_Setup) |
-
-说明：A100 80GB 显存足以让 BF16 全模型常驻，而 C500 64GB 必须做部分 offload；两边软件栈、文本长度、解码实现也有差异，以上仅作量级参考。C500 实测 BF16 算力峰值约 200.2 TFLOPS（4096³），低于 A100 80GB 的 312 TFLOPS 理论值；最终 5s 12.7 s 已接近 C500 的 BF16 roofline（22B/18.99B 参数 8 步线性层 GEMM 理论下限约 10 s，再加解码/文本/搬运）。
-
-### 2.4 质量/一致性注意
-
-- **文本分桶 128** 能生成连贯的狐狸雪景视频，同 seed 下与固定 1024 的内容构图会不同：
-  - 5s：PSNR-Y 13.18 dB / SSIM 0.57；10s：PSNR-Y 13.97 dB / SSIM 0.69
-  - 若业务要求同 seed 可复现或与 1024 高度一致，需要试 256/512 分桶或关闭 `ENABLE_SEQLEN_BUCKET`。
-- **部分 offload** 与旧的整模块交错方案在同 seed 下也有像素级数值漂移（5s PSNR-Y 约 23.9 dB，10s 约 34.3 dB），同配置重复请求逐帧完全一致；推测来自显存布局/非确定性核选择在扩散迭代中的放大。生产使用前建议用多组 prompt/分辨率/时长做质量回归。
 
 ---
 
