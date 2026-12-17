@@ -1,0 +1,82 @@
+# INT8-ConvRot DiT 量化可行性与测试（MetaX C500, LTX-2.5）
+
+## 1. 方案概览
+
+- 目标：把 LTX-2.5 22B DiT 的线性层从 BF16 量化到 **INT8 W8A8 + group-256 Hadamard 旋转（ConvRot）**，在 MetaX C500 单卡 64 GiB 上验证正确性、画质、速度与显存。
+- 计算路径（`ltxops/int8_convrot_patch.py`）：
+  - 离线/加载时权重：`W' = W @ H256`（每行按 256 分组做归一化 Hadamard 旋转，bf16 输入），per-row absmax 得 `scale=max|W'|/127`，`W_int8=round(W'/scale).clamp(-128,127)`（fp32 计算 scale/量化）。
+  - 运行时激活：`x' = x @ H256`（bf16），Triton `quant_row_kernel` 做 per-token absmax 动态 INT8 量化。
+  - GEMM：`torch._int_mm(x_int8, W_int8.T)`（C500 INT8 tensor core，int32 累加）。
+  - 反量化：Triton `dequant_kernel` 融合 `acc * x_scale[:,None] * w_scale[None,:] + bias`，输出 BF16。
+  - 小 M（≤16）回退：权重反量化回 BF16 后做 BF16 matmul。
+- 接入方式：通过 vllm-omni 0.28 的 `quantization_config` 机制注册自定义方法 `int8_convrot`，复用其 meta-device 逐层加载/just-in-time 物化框架；不修改 site-packages。`ltxops/sitecustomize.py` 在 `vllm_omni.quantization.factory` 就绪时注册量化配置，在 `diffusers_loader` 就绪时打两个本地兼容补丁：
+  1. `custom_pipeline + online quant` 时在 `torch.device(target_device)` 下构造模型（原实现 CPU 构造后 `model.to(cuda)` 会对 meta 参数报错，且 `_load_device` 会停在 CPU）。
+  2. 模型加载后把 Gemma 文本编码器（22.28 GiB）换成 CPU pinned 备份并按阶段自动换入/换出（`GEMMA_LOAD ≈ 0.46 s/请求`），其余 DiT/connectors/VAE 常驻 GPU。
+- 量化范围（默认 full）：`transformer_blocks.2..45`（44 个 block，保留官方配方的首尾各 2 个 block 为 BF16）中每个 block 的 26 个线性模块（含融合 `attn1.to_qkv`），共 **1144 个 vLLM Linear 模块**（≈ 官方 1496 个矩阵，gate_logits 由 vLLM 强制保留 BF16）。`keep_small_m_bf16=true` 时仅量化其中 10 个大 M 视频线性层（共 440 个模块），audio/cross-KV/text-KV 等 16 个小 M 层保持 BF16。
+- 开关与文件：
+  - 开关：`/data/ltx25/ltxops/ENABLE_INT8_CONVROT_DIT`（存在生效）
+  - 代码：`ltxops/int8_convrot_patch.py`、`ltxops/sitecustomize.py`
+  - 启动：`/data/ltx25/start_int8.sh`（实验 INT8，`enable_cpu_offload=false`）；回滚：`/data/ltx25/start_baseline.sh`
+  - 日志：`/data/ltx25/logs/int8_convrot.log`、`/data/ltx25/logs/serve_int8.log`
+  - 注意：`enable_cpu_offload=true` 与 online quant 同用时 vllm-omni 会把整个 pipeline `.to("cpu")`，本机 48 GiB cgroup 放不下（~50.3 GiB 权重 + 进程开销），因此实验路径用 `enable_cpu_offload=false` + 自研 Gemma 交换。
+
+## 2. 精度 / 画质结果
+
+统一口径：768×512（5s=121 帧 / 10s=241 帧）、24 fps、seed=1234、fox prompt、8 步 distilled、DiffVAE 解码（与线上基线一致）；对比基线为同配置 BF16 生成视频（`/data/test/quant/ref/`）。
+
+### 2.1 单层 / 权重级
+
+- 随机层（4096×4096，输入 16 通道 ×8 离群值）：convrot rel error 1.27%（cos 0.99992，max diff 0.109），无旋转 3.60%（cos 0.99935）。
+- 真实权重 `transformer_blocks.20.attn2.to_q.weight`：[weight SQNR] 无旋转 per-row INT8 37.17 dB → group-256 Hadamard 旋转后 **41.22 dB**（与 Comfy 官方 INT8 tensorwise+ConvRot 报告 41.3 dB 一致；回到原基后 40.78 dB）。
+- 单元测试真实 vLLM `ColumnParallelLinear` / `QKVParallelLinear`（608? 见 `/data/test/quant/test_patch_unit.py`）：目标层走 int8（rel 0.0127, cos 0.99992），未目标层（block 0 / proj_in）与 BF16 bit-exact；融合 QKV 三 shard 加载正常（rel 0.0127）。
+
+### 2.2 端到端视频（BF16 基线 vs INT8）
+
+| 场景 | 方案 | PSNR avg / Y (dB) | SSIM All / Y | 音频波形 SNR / corr | 音频谱 cos / logLSD | 音频包络 corr |
+|---|---|---:|---:|---:|---:|---:|
+| 768×512 5s | full INT8 | 33.51 / 31.77 | 0.9538 / 0.9330 | 7.72 dB / 0.918 | 0.9779 / 0.357 | 0.961 |
+| 768×512 10s | full INT8 | 36.40 / 34.69 | 0.9666 / 0.9523 | 7.70 dB / 0.918 | 0.9816 / 0.357 | 0.972 |
+| 1280×704 10s | full INT8 | 36.63 / 34.95 | 0.9662 / 0.9524 | 8.18 dB / 0.923 | 0.9838 / 0.360 | 0.981 |
+| 768×512 5s | mixed 440 层 | 33.48 / 31.74 | 0.9540 / 0.9333 | 8.22 dB / 0.925 | 0.9745 / 0.355 | — |
+| 768×512 10s | mixed 440 层 | 33.67 / 31.95 | 0.9499 / 0.9277 | 7.02 dB / 0.901 | 0.9765 / 0.369 | — |
+| 1280×704 10s | mixed 440 层 | 38.26 / 36.59 | 0.9714 / 0.9599 | 8.25 dB / 0.925 | 0.9840 / 0.358 | 0.979 |
+
+- 视觉：并排对比见 `research/quant/cmp/*_sbs_*.jpg`（左 BF16 / 右 INT8）；主体（狐狸姿态、毛色、构图、雪地/树林）一致，差异主要在雪花/背景细纹理与轻微姿态细节（8 步 distilled + 每步重注入噪声会把小权重扰动放大成轨迹差异）。
+- 音频：生成音频能量本身很低（RMS≈0.002–0.004），波形 SNR 7–8 dB 看起来低，但频谱余弦 0.98+、包络相关 0.96–0.98，主体音色/节奏基本保持；正式上线前建议人工听感抽检。
+- 确定性：INT8 同请求重复生成 bit-identical（视频 PSNR=inf/SSIM=1，音频 corr=1.000）。
+- 说明：本次测量在 DiffVAE 解码链路下进行；BF16 参考视频是在基线 `partial_offload(10)` 配置生成，INT8 路径为 Gemma swap（无 DiT block offload），量化误差与执行路径差异都包含在 PSNR/SSIM 中。
+
+## 3. 性能 / 显存 / 启动
+
+统一口径：`diffusion_engine_exec_time_s`（热态/首次标注），DiffVAE v5 + 768×512 5s/10s/1280×704 10s。
+
+| 场景 | BF16 基线 | full INT8 (1144 层) | mixed INT8 (440 层) | 备注 |
+|---|---:|---:|---:|---|
+| 768×512 5s 首次 | 34.10 s (冷) / 27.77 s 热 | 31.66 s 首次 / **27.18 s 热** | 32.83 s 首次 / **27.07 s 热** | 基线热=14:24 smoke / 14:56 ref |
+| 768×512 10s | 64.41 s 首次 | 63.19 s 首次 / **59.95 s 热** | 64.61 s 首次 / **59.81 s 热** | 首次含形状编译 |
+| 1280×704 10s | 165.78 s 首次 | **164.03 s 首次** | **163.49 s 首次** | 无 OOM（Gemma CPU swap）|
+| 启动到 ready | ~4 min 17 s | ~2 min 46 s | ~2 min 38 s | |
+| Model loading 常驻（swap 后） | GPU 驻留 38 blocks（38.09 GiB alloc）| **28.01 GiB** | 32.82 GiB | 含 Gemma 已换出到 CPU |
+| CPU 进程 VmHWM | 47.9 GiB | **21.7 GiB** | 21.6 GiB | 48 GiB cgroup 下余量大幅增加 |
+| 每请求交换 | Gemma 22.28 + connectors 5.91 + DiT前10 blocks 7.20 GiB（~0.84 s） | Gemma 22.28 GiB H2D（~0.46 s） | 同左 | |
+| 量化阶段耗时 | — | 1144 层共 3.5 s（最大单层 750 ms） | 440 层，加载 51.95 s | 加载流式逐层量化 |
+
+- 速度收益有限的原因：DiffVAE 解码/文本/VAE 等不量化部分占主要时间；DiT 8 步中 attention/逐元素与大量小层调用也占一定比例；microbench 上大 shape（16384×4096 M=6144）INT8 线性 1.23–1.36×，但整条 8 步 DiT 只有 ~3–5%。量化主要收益是 **显存/CPU 内存大幅下降 + 启动更快**，并留有进一步优化空间（融合 activation rotate+quant、减少 Python/内核启动、可选 Conv VAE 路线使 DiT 占比更高）。
+- 对比已有基线：5s 热态 -0.59 s（-2.1%）；10s full INT8 热态比基线首次 -4.47 s，但同口径首次对比 -1.22 s；1280×704 10s 首次 -1.74 s（-1.05%）。不做跨口径夸大。
+
+## 4. 相关文件与产物
+
+- 量化/实验代码：`ltxops/int8_convrot_patch.py`、`ltxops/sitecustomize.py`、`research/quant/quant_linear.py`、`research/quant/quant_kernels.py`、`research/quant/test_patch_unit.py`、`research/quant/bench_linear.py`
+- 启动脚本（远端）：`/data/ltx25/start_int8.sh`、`/data/ltx25/start_baseline.sh`
+- 参考/输出视频（远端）：`/data/test/quant/ref/bf16_*.mp4`、`/data/test/quant/int8_*.mp4`、`/data/test/quant/mixed_*.mp4`
+- 并排对比图（本地）：`research/quant/cmp/*.jpg`
+- 日志：`/data/ltx25/logs/serve_int8.log`、`/data/ltx25/logs/int8_convrot.log`、`/data/test/quant/ref/`、`cmp/`
+
+## 5. 结论与后续
+
+- 可行：INT8-ConvRot W8A8 在 C500 上完整跑通（含融合 QKV、Gemma swap、DiffVAE 10s/1280 解码），权重 SQNR 与官方一致，视频 PSNR 33–37 dB / SSIM 0.95–0.97，视觉基本无差异，显存/CPU 峰值明显下降，端到端速度小幅提升（~1–4%）。
+- 当前默认实验配置：**full INT8（1144 层）**，`keep_small_m_bf16=false`；`start_int8.sh` 已按此配置启动并验证 `quant_layers=1144`、`/v1/models` 200、5s 请求 200（首次 31.58 s，热态约 27.2 s）。运行期间 Gateway 仍为 `/data/ltx25/gateway.py`（8188）。
+- 待定/可选：
+  1. 量化配方选 full（1144 层，省显存）还是 mixed（440 层，保留更多敏感层）；目前数据 full 质量不差且更省显存（28.0 vs 32.8 GiB 常驻），故默认 full；如需切换 mixed 把 `quantization_config.keep_small_m_bf16` 设为 `true` 或删掉该键（代码默认 true）。
+  2. 若需要把速度收益做大：1) 融合 rotate+quant Triton kernel；2) 减少逐层 Python 开销；3) 与 Conv VAE 或 DiffVAE 进一步优化组合（DiT 占比越高量化收益越大）；4) 音频做人工听感 A/B；5) 多 prompt/seed 统计 LPIPS/PSNR 后再决定是否作为默认。
+  3. 回滚：运行 `/data/ltx25/start_baseline.sh`（BF16 + DiffVAE + partial_offload(10)），或删除 `ENABLE_INT8_CONVROT_DIT` 并恢复原 `LTX_OD_KWARGS_JSON`。
