@@ -86,6 +86,34 @@
 - Conv VAE 下 DiT/文本占比更高，量化收益比 DiffVAE 配置更明显（热态 -5.2% 至 -9.4%）；`Model loading` 常驻 **27.24 GiB**，进程 `VmHWM` 约 **21.9 GiB**。
 - 产物：`/data/test/quant/int8conv_*`、对比图 `cmp/int8conv_*_sbs_*.jpg`；当前服务运行的就是 INT8 + Conv VAE（pid 349397，8098，Gateway 8188）。
 
+## 3.2 Gemma INT8-ConvRot 量化 + DiT/Gemma 全量常驻（Conv VAE）
+
+Gemma4 12B 文本编码器共 48 层 328 个语言模型线性层（q/k/v/o + MLP gate/up/down），量化 10.8999B 元素：BF16 20.30 GiB → INT8 10.15 GiB（省 10.15 GiB）；embedding/lm_head/视觉/音频投影保持 BF16。独立验证：Gemma GPU 占用 22.38→12.24 GiB，量化 1.04s；128 token 前向 124.02→136.07 ms（反慢 9%，小 M 4-kernel 开销）；hidden-states rel=0.383、cos=0.926、maxdiff=148.3。
+
+全量常驻（`DISABLE_INT8_GEMMA_SWAP`，Conv VAE，red fox prompt，seed=1234）：
+
+| 配置 | 权重常驻 | 768×512 5s（冷/热） | 768×512 10s（冷/热） | 1280×704 10s（冷/热） |
+|---|---:|---:|---:|---:|
+| full DiT + Gemma 全量常驻 | **39.37 GiB** | 16.227 / **11.682 s** | 28.563 / **25.056 s** | 78.233 / **75.264 s** |
+| mixed DiT + Gemma 全量常驻 | **44.17 GiB** | 15.850 / **11.589 s** | 28.104 / **24.953 s** | **OOM（CUDNN）** |
+| 对照 full DiT + Gemma BF16 全量常驻 | 49.51 GiB | 16.507 / 11.710 s | 28.350 / 25.024 s | OOM（需 +3.24 GiB） |
+| 对照 mixed DiT + Gemma BF16 全量常驻 | 54.32 GiB | 15.809 / 11.714 s | OOM | 未测 |
+
+画质（vs 旧 BF16 Conv VAE 基线）：
+
+| 配置/场景 | PSNR avg / Y (dB) | SSIM All / Y | 音频波形 SNR / corr | 音频谱 cos / 包络 corr |
+|---|---:|---:|---:|---:|
+| full+Gemma 5s | 31.61 / 30.07 | 0.945 / 0.933 | 9.85 dB / 0.949 | 0.9909 / 0.9953 |
+| full+Gemma 10s | 31.81 / 30.22 | 0.948 / 0.933 | 11.45 dB / 0.965 | 0.9906 / 0.9666 |
+| full+Gemma 1280 10s | 26.78 / 25.21 | 0.914 / 0.893 | 5.32 dB / 0.858 | 0.9745 / 0.9240 |
+| mixed+Gemma 5s | 34.09 / 32.58 | 0.960 / 0.951 | 10.41 dB / 0.955 | 0.9910 / 0.9930 |
+| mixed+Gemma 10s | 28.42 / 26.81 | 0.917 / 0.894 | 12.27 dB / 0.971 | 0.9922 / 0.9786 |
+
+- Gemma 量化前后直接差异（同 DiT 配方 no-Gemma vs Gemma）：full 5s PSNR 31.02/SSIM 0.938、10s 32.29/0.948、1280 31.03/0.946；mixed 5s 33.87/0.954。Gemma 量化对画质扰动明显但单 seed 下并非单调，1280 音频波形 SNR 最低（5.32 dB / corr 0.858）；并排帧视觉仍接近。
+- full+Gemma 全量常驻是唯一能覆盖 1280×704 10s 的全量方案，但 1280 时 smi 仍达 64.85 GB/65.5 GB（Conv VAE CUDNN workspace），余量约 0.7 GB、76°C；mixed+Gemma 仅支持 ≤768×512 10s。
+- Gemma 量化靠省内存让全量常驻成为可能，端到端速度主要来自省掉 Gemma swap（0.39s 5s/10s、0.33s 1280），Gemma 自身前向因小 M 反而慢 12ms。
+- 汇总数据：`research/quant/results/{benchmark_summary,quality_summary,gemma_quant_standalone,weight_sqnr}.tsv`；日志同步在本地 `research/quant/remote_logs/`。
+
 ## 4. 相关文件与产物
 
 - 量化/实验代码：`ltxops/int8_convrot_patch.py`、`ltxops/sitecustomize.py`、`research/quant/quant_linear.py`、`research/quant/quant_kernels.py`、`research/quant/test_patch_unit.py`、`research/quant/bench_linear.py`

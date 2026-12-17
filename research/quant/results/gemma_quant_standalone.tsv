@@ -1,0 +1,18 @@
+metric	value	note
+model	Gemma4UnifiedForConditionalGeneration	LTX-2.5 text_encoder, bf16
+quantized_layers	328	48 layers: q/k/v/o (v_proj 40) + MLP gate/up/down
+quantized_elems_B	10.8999	embedding/lm_head/vision/audio proj kept BF16
+bf16_quant_part_gib	20.30	
+int8_quant_part_gib	10.15	
+saved_gib	10.15	
+gemma_total_gpu_alloc_before_gib	22.38	with embeddings/lm_head etc
+gemma_total_gpu_alloc_after_gib	12.24	
+quantize_time_s	1.04	
+tokens_used	20	padded max_length=128
+bf16_forward_ms	124.02	
+int8_forward_ms	136.07	
+speed_ratio	0.91	INT8 slower at small M (328 layers x 4 kernels)
+hidden_states_rel_error	0.38256	stacked hidden states (1,128,188160)
+hidden_states_cosine	0.925973	
+hidden_states_maxdiff	148.2812	
+hidden_states_ref_rms	3.3791	

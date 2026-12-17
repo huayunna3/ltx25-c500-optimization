@@ -28,6 +28,7 @@ _DIR = os.path.dirname(os.path.abspath(__file__))
 FLAG = os.path.join(_DIR, "ENABLE_INT8_CONVROT_DIT")
 LOG = os.path.join(_DIR, "..", "logs", "int8_convrot.log")
 LOG_ON = os.path.join(_DIR, "ENABLE_INT8_CONVROT_LOG")
+NO_SWAP_FLAG = os.path.join(_DIR, "DISABLE_INT8_GEMMA_SWAP")
 
 _applied = False
 _H_CACHE: dict[tuple[int, int, torch.dtype], torch.Tensor] = {}
@@ -145,6 +146,82 @@ def quantize_weight_convrot(w: torch.Tensor, group_size: int = 256):
     return q.contiguous(), scale.contiguous()
 
 
+class Int8ConvRotLinearModule(torch.nn.Module):
+    """Standalone nn.Linear replacement (used for Gemma text encoder)."""
+
+    def __init__(self, linear: torch.nn.Linear, group_size: int = 256):
+        super().__init__()
+        self.in_features = linear.in_features
+        self.out_features = linear.out_features
+        self.group_size = int(group_size)
+        q, scale = quantize_weight_convrot(linear.weight.detach(), self.group_size)
+        self.weight = torch.nn.Parameter(q, requires_grad=False)
+        self.weight_scale = torch.nn.Parameter(scale, requires_grad=False)
+        if linear.bias is not None:
+            self.bias = torch.nn.Parameter(linear.bias.detach().to(torch.bfloat16), requires_grad=False)
+        else:
+            self.register_parameter("bias", None)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        sh = x.shape
+        x2 = x.reshape(-1, sh[-1])
+        orig_dtype = x2.dtype
+        if x2.dtype != torch.bfloat16:
+            x2 = x2.to(torch.bfloat16)
+        g = self.group_size
+        H = _get_hadamard(g, x2.device)
+        xr = (x2.reshape(-1, g) @ H).reshape(x2.shape)
+        M = xr.shape[0]
+        N, K = self.weight.shape
+        if M > 16:
+            xq, xs = _quant_act(xr)
+            acc = torch._int_mm(xq, self.weight.t())
+            y = _dequant_out(acc, xs, self.weight_scale, self.bias)
+        else:
+            wf = (self.weight.float() * self.weight_scale).to(torch.bfloat16)
+            y = F.linear(xr, wf, self.bias.to(torch.bfloat16) if self.bias is not None else None)
+        if orig_dtype != torch.bfloat16:
+            y = y.to(orig_dtype)
+        return y.reshape(*sh[:-1], N)
+
+
+@torch.no_grad()
+def _quantize_gemma_model(te, group_size: int = 256):
+    """Replace Gemma4 text encoder language-model linears with INT8 ConvRot modules."""
+    if te is None:
+        _log("GEMMA_QUANT_SKIP no text_encoder")
+        return None
+    import torch.nn as nn
+
+    t0 = time.perf_counter()
+    names = []
+    for name, mod in te.named_modules():
+        if isinstance(mod, nn.Linear) and ".language_model.layers." in name:
+            names.append(name)
+    elems = 0
+    for name in names:
+        parent_name, _, child = name.rpartition(".")
+        parent = te.get_submodule(parent_name)
+        old = getattr(parent, child)
+        if old.in_features % group_size != 0 or old.out_features < 8:
+            continue
+        elems += old.weight.numel()
+        setattr(parent, child, Int8ConvRotLinearModule(old, group_size))
+        del old
+    try:
+        torch.cuda.empty_cache()
+    except Exception:
+        pass
+    bf16_gib = elems * 2 / 2 ** 30
+    int8_gib = elems / 2 ** 30
+    _log(
+        f"GEMMA_QUANT layers={len(names)} elems={elems/1e9:.4f}B "
+        f"bf16={bf16_gib:.2f}GiB int8={int8_gib:.2f}GiB saved={bf16_gib-int8_gib:.2f}GiB "
+        f"ms={(time.perf_counter()-t0)*1e3:.1f}"
+    )
+    return {"layers": len(names), "elems": elems}
+
+
 # ---------------------------------------------------------------------------
 # vllm-omni quantization method / config
 # ---------------------------------------------------------------------------
@@ -248,6 +325,7 @@ def _make_method_classes():
             group_size: int = 256,
             ignored_layers: list[str] | None = None,
             keep_small_m_bf16: bool = True,
+            quantize_gemma: bool = False,
             activation_scheme: str = "dynamic",
             is_checkpoint_int8_serialized: bool = False,
             **kwargs,
@@ -258,6 +336,7 @@ def _make_method_classes():
             self.group_size = int(group_size)
             self.ignored_layers = ignored_layers or []
             self.keep_small_m_bf16 = bool(keep_small_m_bf16)
+            self.quantize_gemma = bool(quantize_gemma)
             self.activation_scheme = activation_scheme
             self.is_checkpoint_int8_serialized = is_checkpoint_int8_serialized
 
@@ -328,6 +407,9 @@ def _install_gemma_swap(pipeline):
     Frees ~22.3 GiB for DiT / DiffVAE activations; per request only one Gemma
     H2D (~0.47 s) remains.
     """
+    if os.path.exists(NO_SWAP_FLAG):
+        _log("SWAP_SKIP DISABLE_INT8_GEMMA_SWAP flag present (all weights stay on GPU)")
+        return
     te = getattr(pipeline, "text_encoder", None)
     con = getattr(pipeline, "connectors", None)
     dit = getattr(pipeline, "transformer", None)
@@ -441,10 +523,14 @@ def _patch_loader():
             try:
                 qc = getattr(self, "quant_config", None)
                 if qc is not None and qc.get_name() == "int8_convrot":
+                    if getattr(qc, "quantize_gemma", False):
+                        _quantize_gemma_model(getattr(model, "text_encoder", None),
+                                              int(getattr(qc, "group_size", 256)))
                     _install_gemma_swap(model)
             except Exception:
                 import traceback
                 _log("SWAP_INSTALL_FAIL " + traceback.format_exc().replace("\n", " | "))
+                raise
             return model
 
         patched_load._int8_convrot_patched = True

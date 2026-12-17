@@ -30,6 +30,7 @@ rm -f /data/ltx25/ltxops/ENABLE_DIFFVAE_NA
 rm -f /data/ltx25/ltxops/ENABLE_PARTIAL_OFFLOAD
 touch /data/ltx25/ltxops/ENABLE_INT8_CONVROT_DIT
 touch /data/ltx25/ltxops/ENABLE_SEQLEN_BUCKET
+rm -f /data/ltx25/ltxops/DISABLE_INT8_GEMMA_SWAP
 rm -f /data/ltx25/ltxops/ENABLE_TIMERS
 
 export LTX_OD_KWARGS_JSON='{

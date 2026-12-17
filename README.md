@@ -205,7 +205,21 @@ LTX-2.5 新增的可选**扩散视频解码器（DiffVAE，`LTX2VideoDiffusionDe
 
 - 画质 vs 同 prompt/seed 旧 BF16 Conv VAE：768×512 5s PSNR avg 34.28 dB / SSIM 0.959 / 音频谱 cos 0.9967；768×512 10s PSNR avg 30.05 dB / SSIM 0.935 / 音频谱 cos 0.9959；1280×704 10s PSNR avg 27.12 dB / SSIM 0.918 / 音频谱 cos 0.9859（1280 并排帧视觉基本一致，`research/quant/cmp/int8conv_1280_10s_sbs_02.jpg`）。
 - Conv VAE 下 DiT/文本占比更高，量化收益比 DiffVAE 更明显（热态 -5.2% ~ -9.4%）；Model loading 常驻 **27.24 GiB**，进程 `VmHWM` 约 21.9 GiB。启动脚本 `/data/ltx25/start_int8_conv.sh`，产物 `/data/test/quant/int8conv_*`。
-- 当前服务状态：**full INT8（1144 层）+ Conv VAE** 运行在 8098，Gateway 8188 保留。
+**再进一步：量化 Gemma + DiT/Gemma 全量常驻（Conv VAE）**
+
+Gemma4 文本编码器 48 层 328 个线性层（q/k/v/o + MLP gate/up/down）量化（10.8999B 元素）：BF16 20.30 GiB → INT8 10.15 GiB；Gemma GPU 占用 22.38→12.24 GiB；独立前向 124→136 ms（小 M 4-kernel 开销反慢 9%）；hidden-states rel=0.383 / cos=0.926。
+
+| 配置 | 权重常驻 | 768×512 5s（冷/热） | 768×512 10s（冷/热） | 1280×704 10s（冷/热） |
+|---|---:|---:|---:|---:|
+| full DiT + Gemma 全量常驻 | **39.37 GiB** | 16.227 / **11.682 s** | 28.563 / **25.056 s** | 78.233 / **75.264 s** |
+| mixed DiT + Gemma 全量常驻 | **44.17 GiB** | 15.850 / **11.589 s** | 28.104 / **24.953 s** | **OOM（CUDNN）** |
+| full DiT + Gemma BF16 全量常驻 | 49.51 GiB | 16.507 / 11.710 s | 28.350 / 25.024 s | OOM（需 +3.24 GiB） |
+| mixed DiT + Gemma BF16 全量常驻 | 54.32 GiB | 15.809 / 11.714 s | OOM | 未测 |
+
+- 量化画质 vs 旧 BF16 Conv VAE：full+Gemma 5s PSNR 31.61 dB/SSIM 0.945，10s 31.81/0.948，1280 10s 26.78/0.914（音频波形 SNR 5.32 dB/corr 0.858，频谱 cos 0.9745）；mixed+Gemma 5s 34.09/0.960，10s 28.42/0.917。并排帧视觉仍接近；Gemma 量化对画质有可见扰动且 1280 音频指标下降，需选择性量化/听感复核。
+- 速度：full+Gemma 相对 BF16 基线热态 -8.3%（5s）/ -8.1%（10s）/ -9.8%（1280 10s）；1280 时 smi 达 64.85 GB/65.5 GB，余量很紧。mixed+Gemma 仅支持 ≤768×512 10s。
+- 汇总表：`research/quant/results/*.tsv`；对比图 `research/quant/cmp/`；日志 `research/quant/remote_logs/`；启动脚本 `research/quant/start_allgpu_gemma.sh`。
+- 当前服务状态：按最后一次启动记录为 **full INT8（1144 层）+ Gemma INT8 + Conv VAE 全量常驻**（pid 375423，8098 `/v1/models` 200；以实际进程为准）。
 
 ---
 

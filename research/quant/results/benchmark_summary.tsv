@@ -1,0 +1,46 @@
+config	decoder	dit_quant	gemma_quant	gemma_placement	gpu_weights_or_resident_gib	resolution	length	frames	phase	engine_exec_s	status	note
+BF16 baseline (partial_offload(10)+seqlen128)	conv_vae	none	none	swap_gemma_connectors_dit10	~29.9 permanent / ~37.3-38.1 DiT-stage alloc	768x512	5s	121	cold	18.448	ok	old clarity_matrix final config
+BF16 baseline (partial_offload(10)+seqlen128)	conv_vae	none	none	swap_gemma_connectors_dit10	~29.9 permanent / ~37.3-38.1 DiT-stage alloc	768x512	5s	121	warm	12.735	ok	
+BF16 baseline (partial_offload(10)+seqlen128)	conv_vae	none	none	swap_gemma_connectors_dit10	~29.9 permanent / ~37.3-38.1 DiT-stage alloc	768x512	10s	241	cold	29.926	ok	
+BF16 baseline (partial_offload(10)+seqlen128)	conv_vae	none	none	swap_gemma_connectors_dit10	~29.9 permanent / ~37.3-38.1 DiT-stage alloc	768x512	10s	241	warm	27.278	ok	
+BF16 baseline (partial_offload(10)+seqlen128)	conv_vae	none	none	swap_gemma_connectors_dit10	~29.9 permanent / ~37.3-38.1 DiT-stage alloc	1280x704	10s	241	cold	83.378	ok	
+BF16 baseline (partial_offload(10)+seqlen128)	conv_vae	none	none	swap_gemma_connectors_dit10	~29.9 permanent / ~37.3-38.1 DiT-stage alloc	1280x704	10s	241	warm	83.416	ok	
+full INT8 DiT + Gemma swap	conv_vae	1144	none	swap_gemma	27.2352 resident GPU (+22.28 Gemma CPU pinned)	768x512	5s	121	cold	16.435	ok	start_int8_conv.sh
+full INT8 DiT + Gemma swap	conv_vae	1144	none	swap_gemma	27.2352 resident GPU (+22.28 Gemma CPU pinned)	768x512	5s	121	warm	12.071	ok	
+full INT8 DiT + Gemma swap	conv_vae	1144	none	swap_gemma	27.2352 resident GPU (+22.28 Gemma CPU pinned)	768x512	10s	241	cold	28.721	ok	
+full INT8 DiT + Gemma swap	conv_vae	1144	none	swap_gemma	27.2352 resident GPU (+22.28 Gemma CPU pinned)	768x512	10s	241	warm	25.442	ok	
+full INT8 DiT + Gemma swap	conv_vae	1144	none	swap_gemma	27.2352 resident GPU (+22.28 Gemma CPU pinned)	1280x704	10s	241	cold	78.254	ok	
+full INT8 DiT + Gemma swap	conv_vae	1144	none	swap_gemma	27.2352 resident GPU (+22.28 Gemma CPU pinned)	1280x704	10s	241	warm	75.598	ok	
+full INT8 DiT + Gemma BF16 all-GPU	conv_vae	1144	none	all_gpu	49.5120	768x512	5s	121	cold	16.507	ok	DISABLE_INT8_GEMMA_SWAP
+full INT8 DiT + Gemma BF16 all-GPU	conv_vae	1144	none	all_gpu	49.5120	768x512	5s	121	warm	11.710	ok	
+full INT8 DiT + Gemma BF16 all-GPU	conv_vae	1144	none	all_gpu	49.5120	768x512	10s	241	cold	28.350	ok	
+full INT8 DiT + Gemma BF16 all-GPU	conv_vae	1144	none	all_gpu	49.5120	768x512	10s	241	warm	25.024	ok	
+full INT8 DiT + Gemma BF16 all-GPU	conv_vae	1144	none	all_gpu	49.5120	1280x704	10s	241	cold	NA	OOM	tried allocate 3.24 GiB; 61.09 GiB allocated; 0 free
+mixed INT8 DiT + Gemma BF16 all-GPU	conv_vae	440	none	all_gpu	54.3174	768x512	5s	121	cold	15.809	ok	keep_small_m_bf16=true
+mixed INT8 DiT + Gemma BF16 all-GPU	conv_vae	440	none	all_gpu	54.3174	768x512	5s	121	warm	11.714	ok	
+mixed INT8 DiT + Gemma BF16 all-GPU	conv_vae	440	none	all_gpu	54.3174	768x512	10s	241	cold	NA	OOM	CUDNN operator OOM
+mixed INT8 DiT + Gemma BF16 all-GPU	conv_vae	440	none	all_gpu	54.3174	768x512	10s	241	warm	NA	OOM	CUDNN operator OOM
+full INT8 DiT + INT8 Gemma all-GPU	conv_vae	1144	328 all-GPU	39.3689	768x512	5s	121	cold	16.227	ok	quantize_gemma=true + DISABLE_INT8_GEMMA_SWAP
+full INT8 DiT + INT8 Gemma all-GPU	conv_vae	1144	328 all-GPU	39.3689	768x512	5s	121	warm	11.682	ok	
+full INT8 DiT + INT8 Gemma all-GPU	conv_vae	1144	328 all-GPU	39.3689	768x512	10s	241	cold	28.563	ok	
+full INT8 DiT + INT8 Gemma all-GPU	conv_vae	1144	328 all-GPU	39.3689	768x512	10s	241	warm	25.056	ok	
+full INT8 DiT + INT8 Gemma all-GPU	conv_vae	1144	328 all-GPU	39.3689	1280x704	10s	241	cold	78.233	ok	smi 64855 MiB/65536
+full INT8 DiT + INT8 Gemma all-GPU	conv_vae	1144	328 all-GPU	39.3689	1280x704	10s	241	warm	75.264	ok	smi 64815 MiB/65536
+mixed INT8 DiT + INT8 Gemma all-GPU	conv_vae	440	328 all-GPU	44.1744	768x512	5s	121	cold	15.850	ok	
+mixed INT8 DiT + INT8 Gemma all-GPU	conv_vae	440	328 all-GPU	44.1744	768x512	5s	121	warm	11.589	ok	
+mixed INT8 DiT + INT8 Gemma all-GPU	conv_vae	440	328 all-GPU	44.1744	768x512	10s	241	cold	28.104	ok	
+mixed INT8 DiT + INT8 Gemma all-GPU	conv_vae	440	328 all-GPU	44.1744	768x512	10s	241	warm	24.953	ok	
+mixed INT8 DiT + INT8 Gemma all-GPU	conv_vae	440	328 all-GPU	44.1744	1280x704	10s	241	cold	NA	OOM	CUDNN operator OOM; service alive
+BF16 baseline (DiffVAE)	diffvae	none	none	swap_gemma_connectors_dit10	38.09 DiT-stage alloc (incl diffvae 0.78)	768x512	5s	121	warm	27.768	ok	baseline ref video
+BF16 baseline (DiffVAE)	diffvae	none	none	swap_gemma_connectors_dit10	38.09 DiT-stage alloc (incl diffvae 0.78)	768x512	10s	241	cold	64.414	ok	
+BF16 baseline (DiffVAE)	diffvae	none	none	swap_gemma_connectors_dit10	38.09 DiT-stage alloc (incl diffvae 0.78)	1280x704	10s	241	cold	165.778	ok	
+full INT8 DiT + Gemma swap (DiffVAE)	diffvae	1144	none	swap_gemma	28.0122 resident GPU	768x512	5s	121	cold	31.664	ok	first real request shape compile
+full INT8 DiT + Gemma swap (DiffVAE)	diffvae	1144	none	swap_gemma	28.0122 resident GPU	768x512	5s	121	warm	27.179	ok	
+full INT8 DiT + Gemma swap (DiffVAE)	diffvae	1144	none	swap_gemma	28.0122 resident GPU	768x512	10s	241	cold	63.189	ok	
+full INT8 DiT + Gemma swap (DiffVAE)	diffvae	1144	none	swap_gemma	28.0122 resident GPU	768x512	10s	241	warm	59.947	ok	
+full INT8 DiT + Gemma swap (DiffVAE)	diffvae	1144	none	swap_gemma	28.0122 resident GPU	1280x704	10s	241	cold	164.034	ok	
+mixed INT8 DiT + Gemma swap (DiffVAE)	diffvae	440	none	swap_gemma	32.8176 resident GPU	768x512	5s	121	cold	32.830	ok	
+mixed INT8 DiT + Gemma swap (DiffVAE)	diffvae	440	none	swap_gemma	32.8176 resident GPU	768x512	5s	121	warm	27.073	ok	
+mixed INT8 DiT + Gemma swap (DiffVAE)	diffvae	440	none	swap_gemma	32.8176 resident GPU	768x512	10s	241	cold	64.610	ok	
+mixed INT8 DiT + Gemma swap (DiffVAE)	diffvae	440	none	swap_gemma	32.8176 resident GPU	768x512	10s	241	warm	59.806	ok	
+mixed INT8 DiT + Gemma swap (DiffVAE)	diffvae	440	none	swap_gemma	32.8176 resident GPU	1280x704	10s	241	cold	163.487	ok	

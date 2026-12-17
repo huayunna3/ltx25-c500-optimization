@@ -1,0 +1,4 @@
+layer	scheme	weight_sqnr_db	note
+transformer_blocks.20.attn2.to_q.weight	unrotated_int8_per_row	37.17	
+transformer_blocks.20.attn2.to_q.weight	int8_convrot_g256_rotated_basis	41.22	matches Comfy INT8-ConvRot 41.3 dB
+transformer_blocks.20.attn2.to_q.weight	int8_convrot_g256_backrotated	40.78	

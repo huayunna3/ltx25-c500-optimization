@@ -1,0 +1,22 @@
+config	comparison	decoder	resolution	frames	ref_video	psnr_avg_db	psnr_y_db	ssim_all	ssim_y	audio_wave_snr_db	audio_wave_corr	audio_spec_cos	audio_env_corr	note
+full INT8 DiT (Gemma BF16 swap)	vs_bf16_diffvae	diffvae	768x512	121	ref/bf16_768x512_5s.mp4	33.51	31.77	0.9538	0.9330	7.72	0.9180	0.9779	0.9611	deterministic repeat bit-identical
+full INT8 DiT (Gemma BF16 swap)	vs_bf16_diffvae	diffvae	768x512	241	ref/bf16_768x512_10s.mp4	36.40	34.69	0.9666	0.9523	7.70	0.9175	0.9816	0.9721	
+full INT8 DiT (Gemma BF16 swap)	vs_bf16_diffvae	diffvae	1280x704	241	ref/bf16_1280x704_10s.mp4	36.63	34.95	0.9662	0.9524	8.18	0.9231	0.9838	0.9809	
+mixed INT8 DiT (440, Gemma BF16 swap)	vs_bf16_diffvae	diffvae	768x512	121	ref/bf16_768x512_5s.mp4	33.48	31.74	0.9540	0.9333	8.22	0.9246	0.9745		
+mixed INT8 DiT (440, Gemma BF16 swap)	vs_bf16_diffvae	diffvae	768x512	241	ref/bf16_768x512_10s.mp4	33.67	31.95	0.9499	0.9277	7.02	0.9012	0.9765		
+mixed INT8 DiT (440, Gemma BF16 swap)	vs_bf16_diffvae	diffvae	1280x704	241	ref/bf16_1280x704_10s.mp4	38.26	36.59	0.9714	0.9599	8.25	0.9249	0.9840	0.9788	
+full INT8 DiT (Gemma BF16 swap)	vs_bf16_conv_vae	conv_vae	768x512	121	clarity_matrix/final_768x512_5s.mp4	34.28	32.76	0.9589	0.9489	13.85	0.9798	0.9967	0.9979	
+full INT8 DiT (Gemma BF16 swap)	vs_bf16_conv_vae	conv_vae	768x512	241	clarity_matrix/final_768x512_10s.mp4	30.05	28.44	0.9351	0.9172	14.98	0.9840	0.9959	0.9827	
+full INT8 DiT (Gemma BF16 swap)	vs_bf16_conv_vae	conv_vae	1280x704	241	clarity_matrix/final_1280x704_10s.mp4	27.12	25.55	0.9181	0.8981	8.16	0.9229	0.9859	0.9604	
+full INT8 DiT all-GPU (Gemma BF16)	vs_bf16_conv_vae	conv_vae	768x512	121	clarity_matrix/final_768x512_5s.mp4	34.28	32.76	0.9589	0.9489	13.85	0.9798	0.9967	0.9979	bit-identical to swap version
+full INT8 DiT all-GPU (Gemma BF16)	vs_bf16_conv_vae	conv_vae	768x512	241	clarity_matrix/final_768x512_10s.mp4	30.05	28.44	0.9351	0.9172	14.98	0.9840	0.9959	0.9827	bit-identical to swap version
+mixed INT8 DiT all-GPU (Gemma BF16)	vs_bf16_conv_vae	conv_vae	768x512	121	clarity_matrix/final_768x512_5s.mp4	32.65	31.21	0.9441	0.9309	14.71	0.9830		
+full INT8 DiT + INT8 Gemma all-GPU	vs_bf16_conv_vae	conv_vae	768x512	121	clarity_matrix/final_768x512_5s.mp4	31.61	30.07	0.9448	0.9326	9.85	0.9491	0.9909	0.9953	
+full INT8 DiT + INT8 Gemma all-GPU	vs_bf16_conv_vae	conv_vae	768x512	241	clarity_matrix/final_768x512_10s.mp4	31.81	30.22	0.9481	0.9334	11.45	0.9646	0.9906	0.9666	
+full INT8 DiT + INT8 Gemma all-GPU	vs_bf16_conv_vae	conv_vae	1280x704	241	clarity_matrix/final_1280x704_10s.mp4	26.78	25.21	0.9135	0.8928	5.32	0.8579	0.9745	0.9240	
+mixed INT8 DiT + INT8 Gemma all-GPU	vs_bf16_conv_vae	conv_vae	768x512	121	clarity_matrix/final_768x512_5s.mp4	34.09	32.58	0.9604	0.9512	10.41	0.9554	0.9910	0.9930	
+mixed INT8 DiT + INT8 Gemma all-GPU	vs_bf16_conv_vae	conv_vae	768x512	241	clarity_matrix/final_768x512_10s.mp4	28.42	26.81	0.9165	0.8942	12.27	0.9712	0.9922	0.9786	
+Gemma quant effect (full DiT)	vs_nogemma_quant_same_dit	conv_vae	768x512	121	allgpu_full_768x512_5s_warm.mp4	31.02	29.51	0.9376	0.9244	10.74	0.9580		
+Gemma quant effect (full DiT)	vs_nogemma_quant_same_dit	conv_vae	768x512	241	allgpu_full_768x512_10s_warm.mp4	32.29	30.70	0.9480	0.9333	12.43	0.9721		
+Gemma quant effect (full DiT)	vs_nogemma_quant_same_dit	conv_vae	1280x704	241	int8conv_1280x704_10s_warm.mp4	31.03	29.46	0.9459	0.9316	7.99	0.9245		
+Gemma quant effect (mixed DiT)	vs_nogemma_quant_same_dit	conv_vae	768x512	121	allgpu_mixed_768x512_5s_warm.mp4	33.87	32.43	0.9536	0.9429	9.72	0.9483		
