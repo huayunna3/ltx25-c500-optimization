@@ -48,6 +48,57 @@
 - 10s：冷态约 29.94 s，热态 27.28 s（HTTP wall 约 29 s）
 - 相对原始默认：5s 约 **1.27×**，10s 约 **1.12×**；相对固定 1024 的上一轮优化，最终方案在 5s 省约 2.7 s、10s 省约 2.6 s。
 
+### 1.2.1 扩散视频解码器（DiffVAE）优化后耗时与说明
+
+LTX-2.5 新增的可选**扩散视频解码器（DiffVAE，`LTX2VideoDiffusionDecoderModel`）**，decoder-only（417M 参数，BF16 约 0.78 GiB），与卷积 VAE 共享同一 latent 空间；它替换的是**视频解码阶段**（`self.diffusion_decoder` 或 `self.vae` 二选一），不是整个 VAE。作为画质优先方案，在 C500 上经 `ltxops/na3d_triton.py` 的 Triton 3D 邻域注意力后端适配并做了 P1/P2 优化，实测热态如下（同一口径：768×512、24fps、seed=1234、8 步，`partial_offload(10)` + 文本分桶 128）：
+
+| 配置 | 5s（121 帧） | 10s（241 帧） | 说明 |
+|---|---:|---:|---|
+| Conv VAE（`vae/`，当前默认方案） | 12.66–12.72 s | 27.28 s | 卷积解码器，速度优先 |
+| DiffVAE 原始 Triton fallback | 62.583 s | 141.011 s | 官方 `triton_na.py`，未优化 |
+| DiffVAE P1（扁平化 loop / exp2 / pack=2） | 36.650 s | 81.872 s | 单层 stage5 3.03× |
+| **DiffVAE P2（H-tile=4 跨行复用 K/V，当前）** | **28.114 s**（wall 29 s） | **62.432 s**（wall 64 s） | **相对原始 2.23× / 2.26×**；warmup 34.314 s / 65.120 s |
+| DiffVAE P2 独立解码（随机 latent，不计 DiT/文本/搬运） | 20.15 s | 37.13 s | 峰值显存 11.57 / 12.74 GiB |
+
+与 Conv VAE 相比 DiffVAE 仍慢约 2.2–2.3×（最初约 5×）；对画质要求高的场景可切换 DiffVAE，追求速度保持 Conv VAE。
+
+**重构原因 / 哪些地方不兼容：**
+
+- **权重与开关**：vllm-omni 为 LTX-2.5 默认走 `diffusion_decoder`，但我们的 `LTX-2.5-Diffusers` 初始包没有 `diffusion_decoder/`，且 HF 官方仓库均为 gated、HF Hub 不可达。最终从 ModelScope `Lightricks/LTX-2.5` 拉取原生 `vae/ltx-2.5-video-vae-bf16.safetensors`（1.47 GB，整 VAE 含 encoder+decoder），放到模型根目录 `vae/` 下，并用 `diffusers 0.40.0` 默认配置生成 `diffusion_decoder/config.json`，走 vllm-omni 的 `from_ltx25_native_checkpoint` 只加载 decoder。官方 Diffusers 配置里的 `decoder_keyframe_type_embedding` 字段当前 `diffusers 0.40.0` 类不支持，因此使用本地生成配置。
+- **NATTEN 依赖不可用**：vllm-omni 强制使用 `LTX2VideoVaeNeighborhoodNattenProcessor` → `kernels.get_kernel("shi-labs/natten", version=1)`。当前环境 `kernels 0.14.1` 已装但 `natten` 未装、HF Hub 不可达；`hf-mirror.com` 虽可访问 `shi-labs/natten` Kernel API，但其预编译变体只有 NVIDIA CUDA + torch 2.11/2.12/2.13（`kernels.has_kernel(...) == False`，`torch 2.10.0+metax3.8.2.2` 不匹配，且不支持 MACA），无法在 C500 上运行。diffusers 的 FlexAttention fallback 会在生产视频尺寸下构造超大 `BlockMask`（官方注释示例单个 stage 就需约 167 GiB），也不可用。
+- **Triton 后端适配**：改用官方 Lightricks/LTX-2 仓库的 Triton fallback `packages/ltx-core/.../fallback_na/triton_na.py`（vendored comfy-kitchen），在 `ltxops/na3d_triton.py` 中实现非因果 3D 邻域注意力（inward-shift 窗口语义、fp32 online softmax、无 N×N 矩阵）。P1/P2 优化：去掉 wk 内层循环、扁平化 `(tk,hk)` plane 循环、`exp2` softmax、plane 打包，以及 `h_tile=4 × 16 = 64 queries` 的 H 方向 query tile 跨行复用 K/V。**当前 `na3d_triton.py` 仅支持非因果（DiffVAE 本身非因果）、`head_dim=64`、`kw<=16`**；不提供 NATTEN 的 causal/keyframe 变体。
+- **Tiling 传递问题**：yaml 里的 `vae_use_tiling: true` 没有传到 `OmniDiffusionConfig`，导致服务实际未开启 DiffVAE tiling，10s（241 帧）全量解码触发 OOM（试分配 724 MiB，active 61.41 GiB）。在 `LTX_OD_KWARGS_JSON` 中显式加 `"vae_use_tiling": true` 后正常；5s/10s 峰值约 11.6–12.7 GiB 解码激活，服务各阶段显存可容纳（`partial.log` 显示 Gemma 阶段仍有余量）。
+
+**保留不变的部分：**
+
+- Conv VAE 路径完整保留：`vae/` 下的卷积 VAE 模型、`AutoencoderKLLTX2Video` 解码/编码及原 yaml（`/data/ltx25/ltx25.conv_bak.yaml`，仓库 `config/ltx25.yaml`）未改动；DiffVAE 模式下 `audio_vae` + `vocoder` 音频链路、`text_encoder`/`connectors`/`duration_head`/`transformer`/`scheduler` 均不变。
+- 原有优化全部保留：`diffusion_compile_dynamic=false`、`partial_offload(10)` + 永久 CPU pinned 备份、文本分桶 `seqlen_patch.py`；无新增 site-packages 改动，DiffVAE 只通过 `PYTHONPATH=/data/ltx25/ltxops` + `sitecustomize.py` 注入 `ltxops/diffvae_na_patch.py`。
+- 开关式可回滚：`ltxops/ENABLE_DIFFVAE_NA` 存在才启用 Triton 邻接补丁；删除即回到原 Conv VAE 路径。
+
+**如何更换 VAE：**
+
+1. **Conv VAE → DiffVAE**
+   - 确认权重：`/data/ltx25/models/LTX-2.5-Diffusers/vae/ltx-2.5-video-vae-bf16.safetensors` 和 `/data/ltx25/models/LTX-2.5-Diffusers/diffusion_decoder/config.json` 存在。
+   - 开启补丁：`touch /data/ltx25/ltxops/ENABLE_DIFFVAE_NA`。
+   - yaml 切换：使用 `config/ltx25_diffvae.yaml`（或把 `/data/ltx25/ltx25.yaml` 的 `extras.ltx2_use_conv_vae: true` 改为 `false`）。
+   - 启动环境 `LTX_OD_KWARGS_JSON` 设为（注意必须保留 `"vae_use_tiling": true`）：
+     ```json
+     {
+       "extras": {"ltx2_use_conv_vae": false},
+       "vae_use_tiling": true,
+       "enable_cpu_offload": true,
+       "diffusion_compile_dynamic": false,
+       "custom_pipeline_args": {"pipeline_class": "vllm_omni.diffusion.models.ltx2.pipeline_ltx2.LTX2DistilledOneStagePipeline"}
+     }
+     ```
+   - 停旧服务（用 `serve.pid` 杀子进程+父进程，不要用宽匹配 `pkill -f`），重新 `vllm serve ... --omni --deploy-config ...`，等待 `/v1/models` 就绪（约 4 分钟）；检查 `/data/ltx25/logs/diffvae_na.log` 有 `APPLIED`，即可请求 5s/10s（期望热态约 28.1 s / 62.4 s）。
+2. **DiffVAE → Conv VAE**
+   - 删除开关：`rm -f /data/ltx25/ltxops/ENABLE_DIFFVAE_NA`。
+   - 恢复 yaml：`cp /data/ltx25/ltx25.conv_bak.yaml /data/ltx25/ltx25.yaml`（或 `config/ltx25.yaml` 中 `ltx2_use_conv_vae: true`）。
+   - 把 `LTX_OD_KWARGS_JSON` 中 `"extras": {"ltx2_use_conv_vae": false}` 改回 `true`（`"vae_use_tiling": true` 可保留）。
+   - 重启服务并等待就绪；期望 5s 约 12.7 s、10s 约 27.3 s；日志 `/data/ltx25/logs/partial.log`、`seqlen.log` 应有 `APPLIED`。
+
+更详细的 DiffVAE 结构、P0/P1/P2 基准数据与文件说明见 `docs/DIFFVAE.md`。
 
 ### 1.3 文本分桶 128 / 256 / 512 / 1024 对比（512 最接近 1024 画面）
 
@@ -182,11 +233,14 @@ docs/
   DEPLOY.md                     # 完整部署配方（含环境/模型/补丁/启动/请求）
   RESULTS.md                    # 基准与测量记录
   ISSUES.md                     # 已遇到的问题与解决记录
+  DIFFVAE.md                    # 扩散视频解码器（DiffVAE）+ Triton NA 后端说明
   soak/                         # 稳定性/混合压力测试原始数据 (results.tsv / mem.tsv / run.log)
 ltxops/                         # 运行时补丁，整目录复制到服务器 /data/ltx25/ltxops
-  sitecustomize.py              # PYTHONPATH 注入入口：自动加载下面 3 个补丁
+  sitecustomize.py              # PYTHONPATH 注入入口：自动加载下面 4 个补丁
   partial_offload.py            # 最终：部分 DiT offload + 永久 CPU pinned 备份
   seqlen_patch.py               # 最终：文本序列 128 分桶
+  diffvae_na_patch.py           # 可选：DiffVAE 的 Triton NA processor 补丁（ENABLE_DIFFVAE_NA）
+  na3d_triton.py                # 可选：DiffVAE P2 Triton 3D 邻域注意力 kernel
   offload_patch.py              # 旧：双流交错 overlap_swap（备选）
   rmsnorm.py / elt.py           # TileLang 实验算子（当前部署未启用）
   __init__.py
@@ -197,7 +251,8 @@ patches/
   patch_pipe.py                 # 历史版本（勿单独执行）
   restore_tilelang.sh           # 回滚可选 TileLang reduce.h 补丁（如手动打过）
 config/
-  ltx25.yaml                    # deploy yaml
+  ltx25.yaml                    # deploy yaml（Conv VAE）
+  ltx25_diffvae.yaml            # DiffVAE 配置变体（ltx2_use_conv_vae: false）
   mk_yaml.py                    # 生成 ltx25.yaml（路径写死 /data/ltx25/ltx25.yaml，可手改）
   env.sh                        # 环境变量（HF/TILELANG 缓存目录等）
 bench/
