@@ -10,7 +10,7 @@ _state = {"done": False}
 
 
 def _apply_all():
-    for name in ("offload_patch", "seqlen_patch", "partial_offload"):
+    for name in ("offload_patch", "seqlen_patch", "partial_offload", "diffvae_na_patch"):
         try:
             mod = __import__(name)
             mod._apply()

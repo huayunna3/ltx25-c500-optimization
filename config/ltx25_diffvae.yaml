@@ -1,0 +1,27 @@
+# LTX-2.5 distilled one-stage T2V — MetaX C500 (1x 64 GiB), DiffVAE variant
+#
+# Same as ltx25.yaml except extras.ltx2_use_conv_vae: false -> use LTX-2.5
+# diffusion video decoder (diffusion_decoder/) with the ltxops Triton NA backend.
+# Requires:
+#   touch /data/ltx25/ltxops/ENABLE_DIFFVAE_NA
+#   LTX_OD_KWARGS_JSON must include "vae_use_tiling": true (plus extras false)
+#   vae/ltx-2.5-video-vae-bf16.safetensors + diffusion_decoder/config.json in model root
+async_chunk: false
+trust_remote_code: true
+distributed_executor_backend: mp
+
+stages:
+  - stage_id: 0
+    devices: "0"
+    execution_type: diffusion
+    model_arch: LTX2DistilledOneStagePipeline
+    max_num_seqs: 1
+    tensor_parallel_size: 1
+    enforce_eager: true
+    vae_use_tiling: true
+    enable_cpu_offload: true
+    engine_extras:
+      extras:
+        ltx2_use_conv_vae: false
+    default_sampling_params:
+      seed: 42

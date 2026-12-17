@@ -352,3 +352,4 @@ tail -5 /data/ltx25/logs/seqlen.log      # 应有 APPLIED / CHOOSE orig=1024 new
 - 主机内存 48 GiB cgroup 上限；`partial_offload` 的 CPU pinned 备份约 35.4 GiB，实测 `VmHWM` 约 46.5 GiB，部署时不要同时运行其他大内存进程。
 - 首次请求/形状变化会触发 lazy regional compile，冷态比热态慢；`seqlen_patch` 动态切换 1024↔128 会在同一进程中触发一次新形状编译。
 - 更多问题记录见 [docs/ISSUES.md](docs/ISSUES.md)，完整部署细节见 [docs/DEPLOY.md](docs/DEPLOY.md)，完整实测数据见 [docs/RESULTS.md](docs/RESULTS.md)。
+- DiffVAE（扩散视频解码器）+ Triton 3D 邻域注意力后端：见 [docs/DIFFVAE.md](docs/DIFFVAE.md)，配置变体 `config/ltx25_diffvae.yaml`，补丁 `ltxops/na3d_triton.py` / `ltxops/diffvae_na_patch.py`（5s 28.1s / 10s 62.4s 热态，较原始 Triton 2.2–2.3×）。
