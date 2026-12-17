@@ -195,7 +195,17 @@ LTX-2.5 新增的可选**扩散视频解码器（DiffVAE，`LTX2VideoDiffusionDe
 - 速度收益仅约 **1–4%**（5s 热态 -0.59 s，10s 首次 -1.22 s，1280×704 首次 -1.74 s）：DiffVAE 解码/文本等非量化占比高，且每层 INT8 有 4 个内核启动开销；microbench 上大线性层（16384×4096, M=6144）有 1.23–1.36×。**量化主要收益是显存/CPU 内存大幅下降与启动更快**（DiT 从 35.37 GiB BF16 降到 19.6 GiB 左右，swap 后常驻 28.01 GiB；可安全跑通 1280×704 10s DiffVAE 解码，无 OOM）。
 - 配方取舍：full（1144 层）比 mixed（440 层）少 ~4.8 GiB 常驻，本轮三个场景平均 PSNR 略好，因此当前默认 full；如更看重保留 audio/cross-KV 敏感层，可在 `quantization_config` 中设 `keep_small_m_bf16: true` 切 mixed。
 - 开关/回滚：`ltxops/ENABLE_INT8_CONVROT_DIT` 存在启用；启动脚本 `/data/ltx25/start_int8.sh`（full INT8 + DiffVAE + Gemma swap）；回滚基线 `/data/ltx25/start_baseline.sh`（BF16 + DiffVAE + `partial_offload(10)`）。代码 `ltxops/int8_convrot_patch.py`、`ltxops/sitecustomize.py`，完整记录见 [docs/QUANT.md](docs/QUANT.md)，参考/输出视频与对比图见 `/data/test/quant/{ref,int8_*,mixed_*,cmp}` 与 `research/quant/`。
-- 当前服务状态：**full INT8（1144 层）+ DiffVAE** 运行在 8098，Gateway 8188 保留；启动验证 5s HTTP 200（首次 31.58 s，热态约 27.2 s）。
+**补充：切回 Conv VAE（保留 full INT8 1144 层）实测**（prompt 与旧 BF16 Conv VAE 基线相同：`A red fox in fresh snow at sunrise, warm rim light, 35mm film grain`，seed=1234；旧基线为 `/data/test/clarity_matrix/final_*.mp4`，同为文本分桶 128）：
+
+| 场景 | 旧 BF16 Conv VAE（冷/热） | INT8 + Conv VAE（冷/热） | 热态变化 | 冷态变化 |
+|---|---:|---:|---:|---:|
+| 768×512 5s | 18.448 / 12.735 s | **16.435 / 12.071 s** | -0.664 s（-5.2%） | -2.013 s（-10.9%） |
+| 768×512 10s | 29.926 / 27.278 s | **28.721 / 25.442 s** | -1.836 s（-6.7%） | -1.205 s（-4.0%） |
+| 1280×704 10s | 83.378 / 83.416 s | **78.254 / 75.598 s** | -7.818 s（-9.4%） | -5.124 s（-6.1%） |
+
+- 画质 vs 同 prompt/seed 旧 BF16 Conv VAE：768×512 5s PSNR avg 34.28 dB / SSIM 0.959 / 音频谱 cos 0.9967；768×512 10s PSNR avg 30.05 dB / SSIM 0.935 / 音频谱 cos 0.9959；1280×704 10s PSNR avg 27.12 dB / SSIM 0.918 / 音频谱 cos 0.9859（1280 并排帧视觉基本一致，`research/quant/cmp/int8conv_1280_10s_sbs_02.jpg`）。
+- Conv VAE 下 DiT/文本占比更高，量化收益比 DiffVAE 更明显（热态 -5.2% ~ -9.4%）；Model loading 常驻 **27.24 GiB**，进程 `VmHWM` 约 21.9 GiB。启动脚本 `/data/ltx25/start_int8_conv.sh`，产物 `/data/test/quant/int8conv_*`。
+- 当前服务状态：**full INT8（1144 层）+ Conv VAE** 运行在 8098，Gateway 8188 保留。
 
 ---
 

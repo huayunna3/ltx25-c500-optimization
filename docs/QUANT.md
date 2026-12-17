@@ -64,6 +64,28 @@
 - 速度收益有限的原因：DiffVAE 解码/文本/VAE 等不量化部分占主要时间；DiT 8 步中 attention/逐元素与大量小层调用也占一定比例；microbench 上大 shape（16384×4096 M=6144）INT8 线性 1.23–1.36×，但整条 8 步 DiT 只有 ~3–5%。量化主要收益是 **显存/CPU 内存大幅下降 + 启动更快**，并留有进一步优化空间（融合 activation rotate+quant、减少 Python/内核启动、可选 Conv VAE 路线使 DiT 占比更高）。
 - 对比已有基线：5s 热态 -0.59 s（-2.1%）；10s full INT8 热态比基线首次 -4.47 s，但同口径首次对比 -1.22 s；1280×704 10s 首次 -1.74 s（-1.05%）。不做跨口径夸大。
 
+## 3.1 补充：切回 Conv VAE（保留 INT8 full 1144 层）测试
+
+条件：`ltx25.yaml` 恢复为 Conv VAE（`ltx2_use_conv_vae: true`），启动脚本 `/data/ltx25/start_int8_conv.sh`；其余仍为 full INT8（1144 层）+ Gemma CPU swap、`enable_cpu_offload=false`、文本分桶 128；prompt 使用与旧 Conv VAE 基线相同的 `A red fox in fresh snow at sunrise, warm rim light, 35mm film grain`，seed=1234；对比基线为旧 BF16 Conv VAE `final` 配置（`partial_offload(10)`，视频在 `/data/test/clarity_matrix/final_*.mp4`）。
+
+| 场景 | 旧 BF16 Conv VAE（冷/热） | INT8 + Conv VAE（冷/热） | 热态变化 | 冷态变化 |
+|---|---:|---:|---:|---:|
+| 768×512 5s | 18.448 / 12.735 s | **16.435 / 12.071 s** | -0.664 s（-5.2%） | -2.013 s（-10.9%） |
+| 768×512 10s | 29.926 / 27.278 s | **28.721 / 25.442 s** | -1.836 s（-6.7%） | -1.205 s（-4.0%） |
+| 1280×704 10s | 83.378 / 83.416 s | **78.254 / 75.598 s** | -7.818 s（-9.4%） | -5.124 s（-6.1%） |
+
+- 画质（vs 同 prompt/seed 旧 BF16 Conv VAE 基线，MP4 解码逐帧）：
+
+| 场景 | PSNR avg / Y (dB) | SSIM All / Y | 音频波形 SNR / corr | 音频谱 cos / 包络 corr |
+|---|---:|---:|---:|---:|
+| 768×512 5s | 34.28 / 32.76 | 0.959 / 0.949 | 13.85 dB / 0.980 | 0.9967 / 0.9979 |
+| 768×512 10s | 30.05 / 28.44 | 0.935 / 0.917 | 14.98 dB / 0.984 | 0.9959 / 0.9827 |
+| 1280×704 10s | 27.12 / 25.55 | 0.918 / 0.898 | 8.16 dB / 0.923 | 0.9859 / 0.9604 |
+
+- 1280×704 10s 并排帧视觉基本一致（`research/quant/cmp/int8conv_1280_10s_sbs_02.jpg`）。
+- Conv VAE 下 DiT/文本占比更高，量化收益比 DiffVAE 配置更明显（热态 -5.2% 至 -9.4%）；`Model loading` 常驻 **27.24 GiB**，进程 `VmHWM` 约 **21.9 GiB**。
+- 产物：`/data/test/quant/int8conv_*`、对比图 `cmp/int8conv_*_sbs_*.jpg`；当前服务运行的就是 INT8 + Conv VAE（pid 349397，8098，Gateway 8188）。
+
 ## 4. 相关文件与产物
 
 - 量化/实验代码：`ltxops/int8_convrot_patch.py`、`ltxops/sitecustomize.py`、`research/quant/quant_linear.py`、`research/quant/quant_kernels.py`、`research/quant/test_patch_unit.py`、`research/quant/bench_linear.py`
