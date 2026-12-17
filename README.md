@@ -152,6 +152,51 @@ LTX-2.5 新增的可选**扩散视频解码器（DiffVAE，`LTX2VideoDiffusionDe
 
 原始数据：`docs/soak/results.tsv`、`docs/soak/mem.tsv`、`docs/soak/run.log`；可重跑脚本：`bench/soak_test.sh`（含完整 50 条串行 + 并发 2×5s / 2×10s / 4×5s 流程，可补跑并发阶段）。
 
+### 1.7 INT8-ConvRot DiT 量化效果（C500 实测，非线性常驻方案）
+
+> 口径说明：本节结果在 **DiffVAE 解码 + 8 步 distilled + 文本分桶 128** 配置下测得，prompt 为 `A fox is walking in the snow, with heavy snow falling, gradually approaching the camera`，seed=1234。**不要与 1.1–1.3 的 Conv VAE 12.7 s 等数字直接对比**（解码器不同，且 prompt 也不同）；本节对比基线均为同配置 BF16 服务（DiffVAE v5）生成的视频，产物在 `/data/test/quant/`。
+
+**做了哪些量化：**
+
+- 方案：**INT8 W8A8 + group-256 Hadamard 旋转（ConvRot）**，只量化 DiT 线性层，不量化 Gemma/connectors/VAE。
+- 默认 full 配方：量化 `blocks 2–45`（保留首尾各 2 个 block 为 BF16）内的 26 个线性模块/block（含视频自注意力的融合 `to_qkv`），共 **1144 个 vLLM Linear 模块**；`gate_logits` 仍按 vLLM 原逻辑保持 BF16（对齐官方首尾 block 保留思路）。可选 `keep_small_m_bf16=true` 只量化 10 个大 M 视频线性层/block（共 440 个模块），audio/cross-KV/text-KV 等 16 个小 M 敏感层保持 BF16。
+- 实现：权重加载时按行做 group-256 归一化 Hadamard 旋转 + per-row absmax 量化存 INT8；运行时激活 bf16 旋转 + Triton 融合 per-token 动态 INT8 量化 → `torch._int_mm` int32 累加 → Triton 融合反量化/bias 输出 BF16；小 M（≤16）回退 BF16。
+- 接入：注册 vllm-omni 自定义量化方法 `int8_convrot`，复用其 meta-device 逐层加载，不改 site-packages；`enable_cpu_offload=false`（online quant 与原生 model-level offload 同用时会把 ~50.3 GiB 整模型 `.to("cpu")`，超过 48 GiB cgroup），仅对 **Gemma 22.28 GiB** 做 CPU pinned 备份 + 按阶段换入/换出（`GEMMA_LOAD≈0.46 s/请求`），DiT/connectors/VAE 全常驻 GPU。
+
+**量化精度 / 画质：**
+
+- 真实权重 `transformer_blocks.20.attn2.to_q.weight`：无旋转 per-row INT8 的 weight SQNR 37.17 dB → group-256 旋转后 **41.22 dB**，与 Comfy 官方 INT8 tensorwise+ConvRot 报告的 41.3 dB 基本一致；单层输出相对误差约 1.27%（cos 0.99992），未量化层 bit-exact。
+- 端到端 vs BF16 参考视频（同 prompt/seed/配置，MP4 解码后逐帧统计）：
+
+| 场景 | 配方 | PSNR avg / Y (dB) | SSIM All / Y | 音频谱 cos / 包络 corr | 音频波形 SNR / corr |
+|---|---|---:|---:|---:|---:|
+| 768×512 5s（121 帧） | full 1144 层 | 33.51 / 31.77 | 0.954 / 0.933 | 0.978 / 0.961 | 7.7 dB / 0.918 |
+| 768×512 10s（241 帧） | full 1144 层 | 36.40 / 34.69 | 0.967 / 0.952 | 0.982 / 0.972 | 7.7 dB / 0.918 |
+| 1280×704 10s（241 帧） | full 1144 层 | 36.63 / 34.95 | 0.966 / 0.952 | 0.984 / 0.981 | 8.2 dB / 0.923 |
+| 768×512 5s | mixed 440 层 | 33.48 / 31.74 | 0.954 / 0.933 | 0.975 / — | 8.2 dB / 0.925 |
+| 768×512 10s | mixed 440 层 | 33.67 / 31.95 | 0.950 / 0.928 | 0.977 / — | 7.0 dB / 0.901 |
+| 1280×704 10s | mixed 440 层 | 38.26 / 36.59 | 0.971 / 0.960 | 0.984 / 0.979 | 8.3 dB / 0.925 |
+
+- 视觉：并排对比图在 `research/quant/cmp/*_sbs_*.jpg`（左 BF16 / 右 INT8）；主体姿态、毛色、构图、雪地/树林基本一致，差异集中在雪花/背景细纹理与轻微动作细节（8 步 distilled 每步重注入噪声，会把小权重扰动放大成轨迹差异；也因此单 seed 的 PSNR 会在 33–38 dB 间波动，不能只凭单条样本判定配方优劣）。
+- 音频：生成音频能量很低（RMS≈0.002–0.004），波形 SNR 7–8 dB 并不代表听感差；频谱余弦 0.97–0.98、包络相关 0.96–0.98，主体音色/节奏保持；正式使用前建议做人工听感抽检。
+- 确定性：INT8 同请求重复生成逐帧 bit-identical（视频 PSNR=inf/SSIM=1，音频 corr=1.000）。
+
+**速度 / 显存 / 启动（DiffVAE 配置，`diffusion_engine_exec_time_s`）：**
+
+| 场景 | BF16 基线 | full INT8（1144 层） | mixed INT8（440 层） |
+|---|---:|---:|---:|
+| 768×512 5s | 27.77 s（热态） | **27.18 s 热态**（首次 31.66 s） | **27.07 s 热态**（首次 32.83 s） |
+| 768×512 10s | 64.41 s（首次；形状编译） | **63.19 s 首次 / 59.95 s 热态** | **64.61 s 首次 / 59.81 s 热态** |
+| 1280×704 10s | 165.78 s（首次） | **164.03 s 首次** | **163.49 s 首次** |
+| 启动到 `/v1/models` ready | ~4 min 17 s | **~2 min 46 s**（加载权重 53.5 s，其中 1144 层量化 3.5 s） | ~2 min 38 s |
+| swap 后 Model loading 常驻 | GPU 38 个 DiT block（38.09 GiB alloc） | **28.01 GiB** | 32.82 GiB |
+| CPU 进程 VmHWM | 47.9 GiB | **20.8 GiB** | 21.6 GiB |
+
+- 速度收益仅约 **1–4%**（5s 热态 -0.59 s，10s 首次 -1.22 s，1280×704 首次 -1.74 s）：DiffVAE 解码/文本等非量化占比高，且每层 INT8 有 4 个内核启动开销；microbench 上大线性层（16384×4096, M=6144）有 1.23–1.36×。**量化主要收益是显存/CPU 内存大幅下降与启动更快**（DiT 从 35.37 GiB BF16 降到 19.6 GiB 左右，swap 后常驻 28.01 GiB；可安全跑通 1280×704 10s DiffVAE 解码，无 OOM）。
+- 配方取舍：full（1144 层）比 mixed（440 层）少 ~4.8 GiB 常驻，本轮三个场景平均 PSNR 略好，因此当前默认 full；如更看重保留 audio/cross-KV 敏感层，可在 `quantization_config` 中设 `keep_small_m_bf16: true` 切 mixed。
+- 开关/回滚：`ltxops/ENABLE_INT8_CONVROT_DIT` 存在启用；启动脚本 `/data/ltx25/start_int8.sh`（full INT8 + DiffVAE + Gemma swap）；回滚基线 `/data/ltx25/start_baseline.sh`（BF16 + DiffVAE + `partial_offload(10)`）。代码 `ltxops/int8_convrot_patch.py`、`ltxops/sitecustomize.py`，完整记录见 [docs/QUANT.md](docs/QUANT.md)，参考/输出视频与对比图见 `/data/test/quant/{ref,int8_*,mixed_*,cmp}` 与 `research/quant/`。
+- 当前服务状态：**full INT8（1144 层）+ DiffVAE** 运行在 8098，Gateway 8188 保留；启动验证 5s HTTP 200（首次 31.58 s，热态约 27.2 s）。
+
 ---
 
 ## 2. 优化点
@@ -234,13 +279,15 @@ docs/
   RESULTS.md                    # 基准与测量记录
   ISSUES.md                     # 已遇到的问题与解决记录
   DIFFVAE.md                    # 扩散视频解码器（DiffVAE）+ Triton NA 后端说明
+  QUANT.md                      # INT8-ConvRot DiT 量化方案、精度/速度/显存与复现记录
   soak/                         # 稳定性/混合压力测试原始数据 (results.tsv / mem.tsv / run.log)
 ltxops/                         # 运行时补丁，整目录复制到服务器 /data/ltx25/ltxops
-  sitecustomize.py              # PYTHONPATH 注入入口：自动加载下面 4 个补丁
+  sitecustomize.py              # PYTHONPATH 注入入口：自动加载下面补丁（含 int8 提前注册）
   partial_offload.py            # 最终：部分 DiT offload + 永久 CPU pinned 备份
   seqlen_patch.py               # 最终：文本序列 128 分桶
   diffvae_na_patch.py           # 可选：DiffVAE 的 Triton NA processor 补丁（ENABLE_DIFFVAE_NA）
   na3d_triton.py                # 可选：DiffVAE P2 Triton 3D 邻域注意力 kernel
+  int8_convrot_patch.py         # 可选：INT8-ConvRot DiT 量化方法 + Gemma CPU swap（ENABLE_INT8_CONVROT_DIT）
   offload_patch.py              # 旧：双流交错 overlap_swap（备选）
   rmsnorm.py / elt.py           # TileLang 实验算子（当前部署未启用）
   __init__.py
@@ -408,3 +455,4 @@ tail -5 /data/ltx25/logs/seqlen.log      # 应有 APPLIED / CHOOSE orig=1024 new
 - 首次请求/形状变化会触发 lazy regional compile，冷态比热态慢；`seqlen_patch` 动态切换 1024↔128 会在同一进程中触发一次新形状编译。
 - 更多问题记录见 [docs/ISSUES.md](docs/ISSUES.md)，完整部署细节见 [docs/DEPLOY.md](docs/DEPLOY.md)，完整实测数据见 [docs/RESULTS.md](docs/RESULTS.md)。
 - DiffVAE（扩散视频解码器）+ Triton 3D 邻域注意力后端：见 [docs/DIFFVAE.md](docs/DIFFVAE.md)，配置变体 `config/ltx25_diffvae.yaml`，补丁 `ltxops/na3d_triton.py` / `ltxops/diffvae_na_patch.py`（5s 28.1s / 10s 62.4s 热态，较原始 Triton 2.2–2.3×）。
+- INT8-ConvRot DiT 量化（实验）：见 [docs/QUANT.md](docs/QUANT.md) 与 1.7 节；补丁 `ltxops/int8_convrot_patch.py`（`ENABLE_INT8_CONVROT_DIT`，当前实验服务用 full 1144 层 + DiffVAE + Gemma CPU swap，回滚用 `/data/ltx25/start_baseline.sh`）。
